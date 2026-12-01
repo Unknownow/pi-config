@@ -14,7 +14,7 @@ import { JobLock, type Me, pidAlive } from "./lock.ts";
 import { append, inboxPath, outboxPath, takeNew, type OutMsg } from "./mailbox.ts";
 import { type RpcCallbacks, type RpcWorker, startWorker as realStartWorker, type WorkerOpts } from "./rpc.ts";
 import type { Run } from "./sh.ts";
-import { ADVISOR_CAP_ENV, costOf, forwardedServers, loadConfig as loadAgentsConfig, type ReviewResult, roleTools, runCritic, runJudge, type RunOptions, type RunResult, TOOLS_ENV, USAGE_FILE_ENV } from "../agents/api.ts";
+import { acquireLock, ADVISOR_CAP_ENV, costOf, forwardedServers, loadConfig as loadAgentsConfig, type ReviewResult, roleTools, runCritic, runJudge, type RunOptions, type RunResult, TOOLS_ENV, USAGE_FILE_ENV } from "../agents/api.ts";
 import { ADVISOR_CAP, AGENTS_USAGE_FILE, advisorRunsUsed, draftCriticCost, readNewUsage } from "./usage.ts";
 import { AMENDMENT_CRITERIA, CRITIC_ABOUT } from "./reviews.ts";
 import { applySnapshot } from "./snapshot.ts";
@@ -479,6 +479,8 @@ export class Engine {
 			wake: (text) => this.d.wake(text),
 			isOwner: () => jr.lock.isOwner(),
 			stopped: () => jr.stopRequested || jr.lost,
+			signal: jr.abort.signal,
+			lock: (resource, signal) => acquireLock(resource, { signal }),
 			wt: d.wt,
 			job: (id) => this.peek(id),
 			worker: jr.ws,

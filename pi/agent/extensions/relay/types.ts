@@ -3,7 +3,7 @@
 import type { RelayConfig } from "./config.ts";
 import type { Job } from "./job.ts";
 import type { Run } from "./sh.ts";
-import type { DiffPart, Finding, ReviewResult, RunOptions } from "../agents/api.ts";
+import type { DiffPart, Finding, HeldLock, ReviewResult, RunOptions } from "../agents/api.ts";
 
 export type StepName = "dispatch" | "followup" | "work" | "judge" | "deliver" | "report" | "cleanup";
 
@@ -72,6 +72,10 @@ export interface StepCtx {
 	isOwner(): boolean;
 	/** The lead stopped the job (or its budget ended) while a step ran: the step must not push, merge or change state. */
 	stopped(): boolean;
+	/** The job's abort signal: it aborts when the job stops. */
+	signal: AbortSignal;
+	/** Waits for the machine-wide lock of a resource (agents' `acquireLock`); rejects with an AbortError when `signal` aborts. */
+	lock(resource: string, signal: AbortSignal): Promise<HeldLock>;
 	wt: Wt;
 	/** Another job of this lead (in memory, or from disk): a stacked job reads its predecessor's state. */
 	job(id: string): Job | undefined;

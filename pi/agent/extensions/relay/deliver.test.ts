@@ -25,6 +25,7 @@ interface Scenario {
 	prompts: string[];
 	wakes: string[];
 	logs: string[];
+	locks: string[];
 	repos: { main: string; bare: string; wt: string }[];
 	push(i: number, file: string, content: string): void;
 	commit(i: number, file: string, content: string): void;
@@ -52,6 +53,7 @@ function scenario(n: number, briefOver: Parameters<typeof brief>[0] = {}, cfgRaw
 	const prompts: string[] = [];
 	const wakes: string[] = [];
 	const logs: string[] = [];
+	const locks: string[] = [];
 	const cfg = parseConfig(cfgRaw).config;
 	const ctx: StepCtx = {
 		dir: sets,
@@ -65,6 +67,12 @@ function scenario(n: number, briefOver: Parameters<typeof brief>[0] = {}, cfgRaw
 		wake: (t) => wakes.push(t),
 		isOwner: () => true,
 		stopped: () => stopped.value,
+		signal: new AbortController().signal,
+		lock: async (resource, signal) => {
+			if (signal.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+			locks.push(`acquire ${resource}`);
+			return { file: "", token: "", lost: false, signal, release: () => void locks.push(`release ${resource}`) };
+		},
 		wt: { create: async () => ({ error: "x" }), remove: async () => ({ error: "x" }) },
 		worker: { alive: true, settled: true, exited: false, nudges: 0, openAsks: [] },
 		startWorker: async () => {},
@@ -88,6 +96,7 @@ function scenario(n: number, briefOver: Parameters<typeof brief>[0] = {}, cfgRaw
 		prompts,
 		wakes,
 		logs,
+		locks,
 		repos,
 		push(i, file, content) {
 			const d = other(i);
@@ -190,6 +199,38 @@ test("a stop while delivery runs means no push and no merge", async () => {
 		assert.equal(git(s.repos[0].bare, "branch", "--list", "wt/r1"), "");
 		assert.equal(s.job.repos[0].merged, undefined);
 		assert.equal(git(s.repos[0].bare, "log", "--oneline", "main").split("\n").length, 1);
+	} finally {
+		stopped.value = false;
+		s.clean();
+	}
+});
+
+test("the Verify run after a rebase takes the tests lock once and releases it, also when a command fails", async () => {
+	for (const cmd of ['node -e "process.exit(0)"', 'node -e "process.exit(2)"']) {
+		const s = scenario(1, { ...MERGE, verify: cmd }, { verifyAfterRebase: true });
+		try {
+			s.push(0, "b.txt", "up\n");
+			await deliverStep.run(s.job, s.ctx);
+			assert.deepEqual(s.locks, ["acquire tests", "release tests"], cmd);
+		} finally {
+			s.clean();
+		}
+	}
+});
+
+test("a stop while the tests lock is awaited: no push, no merge, no release, no delivery note", async () => {
+	const s = scenario(1, { ...MERGE, verify: 'node -e "process.exit(0)"' }, { verifyAfterRebase: true });
+	const aborted = new AbortController();
+	aborted.abort();
+	s.ctx.signal = aborted.signal;
+	try {
+		s.push(0, "b.txt", "up\n");
+		stopped.value = true;
+		assert.equal(await deliverStep.run(s.job, s.ctx), "report");
+		assert.deepEqual(s.locks, []);
+		assert.ok(!s.job.notes.some((n) => n.startsWith("delivery stopped:")), s.job.notes.join("\n"));
+		assert.equal(git(s.repos[0].bare, "branch", "--list", "wt/r1"), "");
+		assert.equal(s.job.repos[0].merged, undefined);
 	} finally {
 		stopped.value = false;
 		s.clean();
