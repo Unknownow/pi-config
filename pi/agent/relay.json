@@ -22,8 +22,8 @@
     }
   },
   "editBudget": {
-    "lines": 40,
-    "files": 3
+    "lines": 200,
+    "files": 5
   },
   "maxJobs": 3,
   "caps": {
