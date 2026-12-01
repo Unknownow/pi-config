@@ -11,6 +11,7 @@ import { parseConfig } from "./config.ts";
 import { run } from "./sh.ts";
 import { jobDiffParts } from "./steps/loop.ts";
 import { deliverStep, mergeAllowed, pushJobBranch, verifyCommands } from "./steps/deliver.ts";
+import { removeDeliveredSet } from "./delivery.ts";
 import type { StepCtx } from "./types.ts";
 import { git, makeRepo, tmpDir, cleanup } from "./test/helpers.ts";
 import { brief } from "./test/env.ts";
@@ -524,6 +525,124 @@ test("a follow-up with no newer upstream keeps followBase as its diff base", asy
 		const [part] = await jobDiffParts(s.job, s.ctx);
 		assert.equal(part.base, r.followBase);
 		assert.deepEqual(part.names, ["b2.txt"]);
+	} finally {
+		s.clean();
+	}
+});
+
+/** Makes every repo of the scenario a local delivery into its main checkout (on main); returns every git and gh call made from here on. */
+function local(s: Scenario): string[][] {
+	for (const r of s.job.repos) {
+		r.delivery = "local";
+		r.deliverTo = { folder: r.main, branch: "main" };
+	}
+	const calls: string[][] = [];
+	const real = s.ctx.run;
+	s.ctx.run = async (cmd, args, cwd, opts) => {
+		calls.push([cmd, ...args]);
+		return real(cmd, args, cwd, opts);
+	};
+	return calls;
+}
+
+test("local delivery: rebase onto the lead's moved branch, one squashed commit (title, job id in the body), ff of the lead's branch; no fetch, push or gh; merge: no does not hold it", async () => {
+	const s = scenario(1, { authority: { merge: "no" } });
+	try {
+		const calls = local(s);
+		const main = s.repos[0].main;
+		s.commit(0, "c.txt", "c\n");
+		// the lead commits on its branch meanwhile
+		fs.writeFileSync(path.join(main, "b.txt"), "lead\n");
+		git(main, "commit", "-qam", "lead work");
+		const leadHead = git(main, "rev-parse", "main");
+		const originMain = git(s.repos[0].bare, "rev-parse", "main");
+		assert.equal(await deliverStep.run(s.job, s.ctx), "report", s.wakes.join(" | "));
+		const r = s.job.repos[0];
+		assert.equal(r.merged, true);
+		assert.equal(git(main, "rev-parse", "main"), r.deliveredSha);
+		assert.equal(git(main, "rev-parse", "main~1"), leadHead, "one commit on top of the lead's branch");
+		assert.equal(git(main, "log", "-1", "--format=%s|%b", "main"), "t|relay job r1");
+		assert.equal(fs.readFileSync(path.join(main, "greeting.txt"), "utf8"), "hello\n", "the lead's working tree has the job's files");
+		assert.equal(fs.readFileSync(path.join(main, "c.txt"), "utf8"), "c\n");
+		assert.ok(r.passedViaRebase);
+		assert.ok(!calls.some((c) => c[0] === "gh"), "no gh call");
+		assert.ok(!calls.some((c) => c[0] === "git" && (c[1] === "push" || c[1] === "fetch")), calls.map((c) => c.join(" ")).join("\n"));
+		assert.equal(git(s.repos[0].bare, "rev-parse", "main"), originMain, "origin untouched");
+		assert.equal(git(s.repos[0].bare, "branch", "--list", "wt/r1"), "", "nothing pushed");
+		assert.equal(s.job.waiting, undefined);
+	} finally {
+		s.clean();
+	}
+});
+
+test("local delivery: conflicting uncommitted changes in the lead's folder make the job wait (one wake, nothing touched); the retry after the folder is clean delivers", async () => {
+	const s = scenario(1);
+	try {
+		local(s);
+		const main = s.repos[0].main;
+		s.commit(0, "a.txt", "job\n");
+		fs.writeFileSync(path.join(main, "a.txt"), "lead dirty\n");
+		const mainBefore = git(main, "rev-parse", "main");
+		assert.equal(await deliverStep.run(s.job, s.ctx), "wait");
+		assert.match(s.job.waiting?.note ?? "", /conflicting uncommitted changes: a\.txt/);
+		assert.equal(s.wakes.length, 1);
+		assert.match(s.wakes[0], /^relay job r1 is waiting: your folder has conflicting uncommitted changes: a\.txt/);
+		assert.equal(fs.readFileSync(path.join(main, "a.txt"), "utf8"), "lead dirty\n", "the lead's change is untouched");
+		assert.equal(git(main, "rev-parse", "main"), mainBefore);
+		assert.equal(s.job.repos[0].merged, undefined);
+		assert.equal(s.job.round, 0, "no fix round");
+		const squashed = git(s.repos[0].wt, "rev-parse", "HEAD");
+		assert.equal(git(s.repos[0].wt, "rev-list", "--count", `${s.job.repos[0].base}..HEAD`), "1");
+		// still dirty: waits again, without a second wake
+		assert.equal(await deliverStep.run(s.job, s.ctx), "wait");
+		assert.equal(s.wakes.length, 1);
+		// the user puts the file back: the retry delivers the same squashed commit
+		git(main, "checkout", "--", "a.txt");
+		assert.equal(await deliverStep.run(s.job, s.ctx), "report", s.wakes.join(" | "));
+		assert.equal(s.job.repos[0].merged, true);
+		assert.equal(s.job.repos[0].deliveredSha, squashed);
+		assert.equal(git(main, "rev-parse", "main"), squashed);
+		assert.equal(fs.readFileSync(path.join(main, "a.txt"), "utf8"), "job\n");
+		assert.equal(s.job.waiting, undefined);
+	} finally {
+		s.clean();
+	}
+});
+
+test("removeDeliveredSet: force only after every squashed commit is on the lead's branch; then the job branch is deleted and left out of the kept note", async () => {
+	const s = scenario(1);
+	try {
+		local(s);
+		const r = s.job.repos[0];
+		const main = s.repos[0].main;
+		const sha = git(s.repos[0].wt, "rev-parse", "HEAD");
+		r.deliveredSha = sha;
+		r.merged = true;
+		const removes: { name: string; force?: boolean; onBranch: boolean }[] = [];
+		const wt = {
+			create: async () => ({ error: "x" }),
+			addRepo: async () => ({ error: "x" }),
+			remove: async (req: { name: string; force?: boolean }) => {
+				const onBranch = (await run("git", ["merge-base", "--is-ancestor", sha, "main"], main)).code === 0;
+				removes.push({ ...req, onBranch });
+				// a forced remove is only allowed once the check passed
+				if (req.force) assert.equal(onBranch, true, "force: true before the commit is on the lead's branch");
+				git(main, "worktree", "remove", "--force", s.repos[0].wt);
+				return { removed: true, paths: [], backups: [], kept: [`w0: ${r.branch}`], warnings: [] };
+			},
+		};
+		// not on the branch yet: no force, the branch stays
+		let out = await removeDeliveredSet(run, wt, "r1", s.job.repos);
+		assert.equal(removes[0].force, undefined);
+		assert.match(out.note, /branches kept: w0: wt\/r1/);
+		assert.notEqual(git(main, "branch", "--list", "wt/r1"), "");
+		// on the branch: forced, and the job branch is deleted
+		git(main, "worktree", "add", "-q", s.repos[0].wt, "wt/r1");
+		git(main, "merge", "-q", "--ff-only", sha);
+		out = await removeDeliveredSet(run, wt, "r1", s.job.repos);
+		assert.equal(removes[1].force, true);
+		assert.equal(out.note, "");
+		assert.equal(git(main, "branch", "--list", "wt/r1"), "");
 	} finally {
 		s.clean();
 	}
