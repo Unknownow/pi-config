@@ -217,3 +217,13 @@ test("runProcess: timeout, abort and a missing program", async () => {
 	assert.match(ok.output, /out/);
 	assert.match(ok.output, /err/);
 });
+
+test("a first failure that names no file is not recorded as flaky when the rerun passes", async () => {
+	let n = 0;
+	const { report, hits } = await executePlan([group(["a.test.ts", "b.test.ts"])], opts(async () => (n++, n === 1 ? proc("crash", 1) : proc(spec(2, 0), 0))));
+	assert.equal(n, 2);
+	assert.deepEqual(hits, []);
+	assert.deepEqual(report.flaky, []);
+	assert.equal(report.failed, 0);
+	assert.ok(report.notes.some((x) => /without naming/.test(x)));
+});

@@ -277,6 +277,10 @@ export async function executePlan(groups: Group[], o: PlanOptions): Promise<{ re
 			const first = p1.failures.filter((x) => x.file && baseOf(x.file) === baseOf(f));
 			const names = first.flatMap((x) => x.names);
 			if (!stillFailing.includes(f)) {
+				if (!first.length) {
+					report.notes.push(`suite ${g.name}: the first run failed without naming ${f}; it passed on rerun, not recorded as flaky`);
+					continue;
+				}
 				hits.push({ file: key(g, f), names, error: first.flatMap((x) => x.lines).join("\n") || `failed in the first run of ${g.name}` });
 				report.flaky.push({ file: key(g, f), names });
 				continue;

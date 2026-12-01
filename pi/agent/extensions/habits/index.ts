@@ -52,9 +52,9 @@ export default function habits(pi: ExtensionAPI) {
 		nudge.turn(event.message);
 	});
 
-	pi.on("tool_result", async (event: { content?: { type: string }[] }) => {
-		if (!nudge.take()) return undefined;
-		return { content: [...(event.content ?? []), { type: "text" as const, text: NUDGE_TEXT }] };
+	pi.on("tool_result", async (event: { content?: { type: string }[]; structuredContent?: unknown; parentToolCallId?: string }) => {
+		if (event.parentToolCallId || !nudge.take()) return undefined; // a nested call's result never reaches the transcript
+		return { content: [...(event.content ?? []), { type: "text" as const, text: NUDGE_TEXT }], ...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}) };
 	});
 
 	pi.registerTool({
@@ -72,7 +72,8 @@ export default function habits(pi: ExtensionAPI) {
 			all: Type.Optional(Type.Boolean({ description: "Run every suite configured in .pi/habits.json. Use only when the task asks for a full run." })),
 			cwd: Type.Optional(Type.String({ description: "Folder to work in; default the session folder" })),
 		}),
-		async execute(_id, params: { files?: string[]; all?: boolean; cwd?: string }, signal, onUpdate, ctx) {
+		async execute(_id, params: { files?: string[]; all?: boolean; cwd?: string }, abort, onUpdate, ctx) {
+			const signal = abort ?? new AbortController().signal;
 			const cwd = params.cwd ? path.resolve(ctx.cwd, params.cwd) : ctx.cwd;
 			const cfg = loadRepoConfig(cwd);
 			const root = cfg.root ?? cwd;
