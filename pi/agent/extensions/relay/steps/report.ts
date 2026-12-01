@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseBrief } from "../brief.ts";
 import { parseFindings } from "../../shared/findings.ts";
+import { isLocal, localJob, removeDeliveredSet } from "../delivery.ts";
 import type { Job } from "../job.ts";
 import type { Step, StepCtx } from "../types.ts";
 
@@ -63,6 +64,11 @@ export function buildReport(job: Job, brief: string, dir: string): string {
 
 	out.push("## State");
 	for (const r of job.repos) {
+		if (isLocal(r)) {
+			const to = r.deliverTo!;
+			out.push(`- ${r.key}: ${r.deliveredSha ? `delivered to ${to.folder} (${to.branch}), commit ${r.deliveredSha.slice(0, 10)}` : `not delivered (local delivery to ${to.folder}, ${to.branch})`}${r.passedViaRebase ? ", passed via rebase" : ""}`);
+			continue;
+		}
 		const bits = [`${r.key}: ${r.target}`, r.pr ? `PR ${r.pr}` : r.remoteBranch ? `branch ${r.remoteBranch} pushed, no PR` : "not pushed", r.merged ? "merged" : "not merged", r.passedViaRebase ? "passed via rebase" : ""].filter(Boolean);
 		out.push(`- ${bits.join(", ")}`);
 	}
@@ -87,7 +93,7 @@ export const reportStep: Step = {
 		ctx.save(job);
 		const how = howEnded(job);
 		const merged = job.repos.filter((r) => r.merged).length;
-		ctx.wake(`relay job ${job.id} ${how}: ${job.title}\n${job.endReason ?? `${merged}/${job.repos.length} repo(s) merged${job.repos.some((r) => r.pr) ? ", PR " + job.repos.filter((r) => r.pr).map((r) => r.pr).join(", ") : ""}`}\nReport: ${file}`);
+		ctx.wake(`relay job ${job.id} ${how}: ${job.title}\n${job.endReason ?? `${merged}/${job.repos.length} repo(s) ${localJob(job) ? "delivered locally" : "merged"}${job.repos.some((r) => r.pr) ? ", PR " + job.repos.filter((r) => r.pr).map((r) => r.pr).join(", ") : ""}`}\nReport: ${file}`);
 		return "cleanup";
 	},
 };
@@ -99,13 +105,11 @@ export const cleanupStep: Step = {
 		const delivered = job.state === "done";
 		const allMerged = job.repos.length > 0 && job.repos.every((r) => r.merged);
 		if (delivered && allMerged) {
-			const r = await ctx.wt.remove({ name: job.set });
-			if ("error" in r) {
-				job.notes.push(`set ${job.set} kept: ${r.error}`);
-				ctx.notify(`relay job ${job.id}: set ${job.set} kept (${r.error})`);
-			} else if (r.kept.length) {
-				job.notes.push(`branches kept: ${r.kept.join(", ")}`);
-				ctx.notify(`relay job ${job.id}: set removed, branches kept: ${r.kept.join(", ")}`);
+			// a local delivery's set is removed with force only once every squashed commit is on the lead's branch; its job branches are deleted then
+			const r = await removeDeliveredSet(ctx.run, ctx.wt, job.set, job.repos);
+			if (r.note) {
+				job.notes.push(r.note);
+				ctx.notify(`relay job ${job.id}: ${r.removed ? `set removed, ${r.note}` : r.note}`);
 			}
 		} else if (delivered) {
 			job.notes.push(`set ${job.set} kept until the PR merges`);

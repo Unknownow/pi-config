@@ -173,7 +173,8 @@ export function world(cfgRaw: object = {}, files?: Record<string, string>, over:
 	const jobRoot = path.join(repo, ".git", "pi", "relay");
 	const wtCalls = { create: [] as any[], remove: [] as any[], addRepo: [] as any[], refuse: 0 };
 	const wt = makeWt(sets, repo, wtCalls);
-	const cfg = parseConfig({ stallMin: 10, ...cfgRaw }).config;
+	// the engine tests were written for remote delivery (push, PR, merge to the bare origin); local-delivery tests pass `delivery: {mode: "local"}`
+	const cfg = parseConfig({ stallMin: 10, delivery: { mode: "remote" }, ...cfgRaw }).config;
 	const w: World = {
 		repo: fwd(repo),
 		bare,

@@ -13,8 +13,14 @@ export interface RepoState {
 	main: string;
 	worktree: string;
 	target: string;
-	/** sha of origin/<target> at dispatch. */
+	/** sha of origin/<target> at dispatch (local delivery: of the lead's branch). */
 	base: string;
+	/** How the repo is delivered; without `deliverTo` a repo is delivered remotely. */
+	delivery?: "local" | "remote";
+	/** Local delivery: the lead's checkout of the repo and the branch checked out there at dispatch; the job's squashed commit is fast-forwarded onto it. */
+	deliverTo?: { folder: string; branch: string };
+	/** Local delivery: the squashed commit fast-forwarded onto `deliverTo.branch`. */
+	deliveredSha?: string;
 	branch: string;
 	remoteBranch?: string;
 	/** The sha of the last push relay made to remoteBranch. */
@@ -89,6 +95,8 @@ export interface Job {
 	paused?: { from: "working" | "judging"; why: string };
 	/** Automatic restarts of the worker since it last reported done (one is allowed). */
 	restarts?: number;
+	/** The last delivery attempt ended `waiting` (local delivery: the lead's folder refused the fast-forward, or a predecessor is not delivered); relay retries it. */
+	waiting?: { note: string };
 	/** A follow-up waiting for its workspace (the "followup" step). */
 	followupPending?: { n: number; text: string };
 	/** What each follow-up asked for, by number (index n-1). */

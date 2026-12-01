@@ -1,13 +1,18 @@
-/** Step "deliver" (D14): rebase, accept, push, open the pull request, merge within Authority, publish. */
+/**
+ * Step "deliver" (D14): rebase, accept, then per repo either remote delivery (push, open the pull request, merge within
+ * Authority) or local delivery (squash into one commit, fast-forward the lead's branch in its folder); then publish.
+ */
 
 import { type AuthorityItem, parseBrief } from "../brief.ts";
 import { repoPolicy } from "../config.ts";
 import { dropSnapshotBranch } from "../snapshot.ts";
+import { currentBranch, isAncestor, isLocal } from "../delivery.ts";
+import { identityEnv } from "../sh.ts";
 import { type Job, type RepoState, stackState } from "../job.ts";
 import { gateCheck, originRepo } from "../../shared/git/merge-gate.ts";
 import { type PushContext, pushProblem } from "../../shared/git/push-guard.ts";
 import { backToWork, failRound, workAmendments } from "./loop.ts";
-import { syncBase } from "./sync-base.ts";
+import { syncBase, upstreamOf } from "./sync-base.ts";
 import type { Step, StepCtx } from "../types.ts";
 
 const firstLine = (s: string) => s.trim().split(/\r?\n/)[0] ?? "";
@@ -32,19 +37,39 @@ export function mergeAllowed(authority: AuthorityItem | undefined, hasApproval: 
 	return policyMerge === "after-pass" && authority?.value !== "no";
 }
 
-type Outcome = { kind: "amended" } | { kind: "done" } | { kind: "stopped" } | { kind: "fix"; reason: string } | { kind: "error"; error: string } | { kind: "retry" };
+/**
+ * `waiting` (local delivery): the job stays in `delivering` with a note; relay retries it (retryWaiting, relay_deliver).
+ * `wake`: the lead is woken once per distinct note (else it only gets a notice).
+ */
+type Outcome = { kind: "amended" } | { kind: "done" } | { kind: "stopped" } | { kind: "fix"; reason: string } | { kind: "error"; error: string } | { kind: "retry" } | { kind: "waiting"; note: string; wake: boolean };
 
-async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): Promise<{ ok: true } | { ok: false; fix?: string; error?: string; stopped?: true }> {
+type Accepted = { ok: true } | { ok: false; fix?: string; error?: string; stopped?: true; waiting?: string };
+
+async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): Promise<Accepted> {
 	const git = (...args: string[]) => ctx.run("git", args, repo.worktree);
-	const fetch = await git("fetch", "origin");
-	if (fetch.code !== 0) return { ok: false, error: `git fetch failed in ${repo.key}: ${firstLine(fetch.stderr)}` };
+	const local = isLocal(repo);
+	// local delivery never reads origin: its upstream is the lead's branch
+	if (!local) {
+		const fetch = await git("fetch", "origin");
+		if (fetch.code !== 0) return { ok: false, error: `git fetch failed in ${repo.key}: ${firstLine(fetch.stderr)}` };
+	}
+	// a local repo stacked on a predecessor waits until the predecessor's squashed commit is on the lead's branch
+	if (local && repo.stackedOn) {
+		const pred = ctx.job(repo.stackedOn.job);
+		const pr = pred?.repos.find((x) => x.main.toLowerCase() === repo.main.toLowerCase());
+		const delivered = pr?.deliveredSha ? await isAncestor(ctx.run, repo.worktree, pr.deliveredSha, repo.deliverTo!.branch) : false;
+		if (!delivered) return { ok: false, waiting: `stacked on job ${repo.stackedOn.job}, which is not delivered to ${repo.deliverTo!.branch} yet; it is delivered after that job` };
+	}
 	// the worker may have rebased the branch itself: start from where it sits now
-	await syncBase(repo, ctx);
-	// a stacked repo rebases onto its predecessor's branch while that is open, and --onto the target once it merged (D17)
-	const stack = stackState(repo, repo.stackedOn ? ctx.job(repo.stackedOn.job) : undefined);
-	const tgt = stack === "open" ? repo.stackedOn!.branch : repo.target;
-	const upstream = firstLine((await git("rev-parse", `origin/${tgt}`)).stdout);
-	if (!upstream) return { ok: false, error: `origin/${tgt} not found in ${repo.key}` };
+	const up0 = upstreamOf(repo, ctx);
+	await syncBase(repo, ctx, local && repo.stackedOn ? { ...up0, stack: "merged", upstream: up0.target } : up0);
+	// a stacked repo rebases onto its predecessor's branch while that is open, and --onto the target once it merged (D17);
+	// a local stacked repo gets here only after its predecessor was delivered
+	const up = upstreamOf(repo, ctx);
+	const stack = local && repo.stackedOn ? "merged" : up.stack;
+	const tgt = stack === "open" ? up.upstream : up.target;
+	const upstream = firstLine((await git("rev-parse", "--verify", "--quiet", `${tgt}^{commit}`)).stdout);
+	if (!upstream) return { ok: false, error: `${tgt} not found in ${repo.key}` };
 	const headTree = firstLine((await git("rev-parse", "HEAD^{tree}")).stdout);
 	if (upstream === repo.base && stack !== "merged") {
 		// nothing new upstream: the judged tree is the tree to deliver, and only that
@@ -57,12 +82,12 @@ async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): 
 	}
 	const jobFiles = (await git("diff", "--name-only", `${repo.base}..HEAD`)).stdout.split(/\r?\n/).filter(Boolean);
 	const upFiles = new Set((await git("diff", "--name-only", `${repo.base}..${upstream}`)).stdout.split(/\r?\n/).filter(Boolean));
-	const rebaseArgs = stack === "merged" ? ["rebase", "--onto", `origin/${repo.target}`, repo.stackedOn!.head] : ["rebase", `origin/${tgt}`];
+	const rebaseArgs = stack === "merged" ? ["rebase", "--onto", up.target, repo.stackedOn!.head] : ["rebase", tgt];
 	const rebase = await ctx.run("git", ["-c", "user.name=relay", "-c", "user.email=relay@localhost", ...rebaseArgs], repo.worktree);
 	if (rebase.code !== 0) {
 		const conflicts = (await git("diff", "--name-only", "--diff-filter=U")).stdout.split(/\r?\n/).filter(Boolean);
 		await git("rebase", "--abort");
-		return { ok: false, fix: `Rebasing ${repo.key} onto origin/${tgt} conflicts in ${conflicts.join(", ") || "some files"}. Rebase your branch onto origin/${tgt}${stack === "merged" ? ` (git rebase --onto origin/${repo.target} ${repo.stackedOn!.head})` : ""}, resolve the conflicts, and report_done again.` };
+		return { ok: false, fix: `Rebasing ${repo.key} onto ${tgt} conflicts in ${conflicts.join(", ") || "some files"}. Rebase your branch onto ${tgt}${stack === "merged" ? ` (git rebase --onto ${up.target} ${repo.stackedOn!.head})` : ""}, resolve the conflicts, and report_done again.` };
 	}
 	repo.base = upstream;
 	// the cut point of a later --onto: the predecessor's head this branch now sits on
@@ -70,10 +95,10 @@ async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): 
 	if (stack === "merged") {
 		// the predecessor merged: this repo is a plain job on the target from here on, and its PR has to follow
 		delete repo.stackedOn;
-		repo.retarget = true;
+		if (!local) repo.retarget = true;
 	}
 	const overlap = jobFiles.filter((f) => upFiles.has(f));
-	if (overlap.length) return { ok: false, fix: `origin/${repo.target} changed files you also changed (${overlap.join(", ")}). The rebase went through, but check that your change still fits what is upstream now, ${verify.trim() ? "run Verify, " : ""}and report_done again.` };
+	if (overlap.length) return { ok: false, fix: `${up.target} changed files you also changed (${overlap.join(", ")}). The rebase went through, but check that your change still fits what is upstream now, ${verify.trim() ? "run Verify, " : ""}and report_done again.` };
 	const newTree = firstLine((await git("rev-parse", "HEAD^{tree}")).stdout);
 	if (newTree !== repo.judgedTree) {
 		// the rerun is opt-in (`verifyAfterRebase`); off, the command list is empty
@@ -86,7 +111,7 @@ async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): 
 			try {
 				for (const c of cmds) {
 					const r = await ctx.shell(c.cmd, repo.worktree);
-					if (r.code !== 0) return { ok: false, fix: `After rebasing onto origin/${repo.target}, Verify failed in ${repo.key}: \`${c.cmd}\` exited ${r.code}.\n\n${r.out.slice(-3000)}` };
+					if (r.code !== 0) return { ok: false, fix: `After rebasing onto ${up.target}, Verify failed in ${repo.key}: \`${c.cmd}\` exited ${r.code}.\n\n${r.out.slice(-3000)}` };
 				}
 			} finally {
 				lock.release();
@@ -163,6 +188,7 @@ async function deliverOnce(job: Job, ctx: StepCtx, attempt: number): Promise<Out
 		const a = await accept(job, repo, ctx, verify);
 		ctx.save(job);
 		if (!a.ok && a.stopped) return { kind: "stopped" };
+		if (!a.ok && a.waiting) return { kind: "waiting", note: a.waiting, wake: false };
 		if (!a.ok) return a.fix ? { kind: "fix", reason: a.fix } : { kind: "error", error: a.error ?? "delivery failed" };
 	}
 	if (ctx.stopped()) return { kind: "stopped" };
@@ -170,7 +196,7 @@ async function deliverOnce(job: Job, ctx: StepCtx, attempt: number): Promise<Out
 	// push each repo, then PRs
 	const slugs = new Map<string, string | undefined>();
 	for (const repo of job.repos) {
-		if (repo.merged) continue;
+		if (repo.merged || isLocal(repo)) continue; // a local repo is never pushed
 		if (ctx.stopped() || !ctx.isOwner()) return { kind: "stopped" };
 		const pol = repoPolicy(ctx.cfg, repo.main);
 		const gh = await github(ctx, repo);
@@ -203,6 +229,13 @@ async function deliverOnce(job: Job, ctx: StepCtx, attempt: number): Promise<Out
 		if (ctx.stopped() || !ctx.isOwner()) return { kind: "stopped" };
 		// an amendment since the PASS holds the merge: nothing merges until the new brief version is judged
 		if (!repo.merged && workAmendments(job, ctx.brief()).length) return { kind: "amended" };
+		// local delivery: the fast-forward of the lead's branch always happens after PASS (merge: no and pr-only are remote rules)
+		if (isLocal(repo)) {
+			if (repo.merged) continue;
+			const out = await deliverLocal(job, repo, ctx, attempt);
+			if (out) return out;
+			continue;
+		}
 		const pol = repoPolicy(ctx.cfg, repo.main);
 		// a stacked repo merges only after its predecessor did: its PR waits against the predecessor's branch
 		if (repo.stackedOn && stackState(repo, ctx.job(repo.stackedOn.job)) === "open") {
@@ -251,6 +284,62 @@ async function deliverOnce(job: Job, ctx: StepCtx, attempt: number): Promise<Out
 	return { kind: "done" };
 }
 
+/** Squashes the job's commits on `repo.base` into one commit (the job title, the job id in the body) in the job's worktree; returns its sha. */
+async function squash(job: Job, repo: RepoState, ctx: StepCtx): Promise<{ sha: string } | { error: string }> {
+	const git = (args: string[], env?: Record<string, string>) => ctx.run("git", args, repo.worktree, env ? { env } : undefined);
+	const count = Number(firstLine((await git(["rev-list", "--count", `${repo.base}..HEAD`])).stdout) || "0");
+	const subject = firstLine((await git(["log", "-1", "--format=%s"])).stdout);
+	const parent = firstLine((await git(["rev-parse", "HEAD^"])).stdout);
+	// already squashed (a retry): keep the commit, so its sha stays the one a dependent may have started from
+	if (count > 0 && !(count === 1 && parent === repo.base && subject === job.title)) {
+		const reset = await git(["reset", "--soft", repo.base]);
+		if (reset.code !== 0) return { error: `git reset --soft failed in the job worktree of ${repo.key}: ${firstLine(reset.stderr)}` };
+		const c = await git(["commit", "-q", "--no-verify", "--allow-empty", "-m", job.title, "-m", `relay job ${job.id}`], await identityEnv(ctx.run, repo.worktree));
+		if (c.code !== 0) return { error: `git commit of the squashed job failed in ${repo.key}: ${firstLine(c.stderr || c.stdout)}` };
+	}
+	const sha = firstLine((await git(["rev-parse", "HEAD"])).stdout);
+	return sha ? { sha } : { error: `no HEAD in the job worktree of ${repo.key}` };
+}
+
+/** The files a refused `git merge --ff-only` names (git lists them indented under "would be overwritten by merge"). */
+export function overwrittenFiles(out: string): string[] {
+	return out
+		.split(/\r?\n/)
+		.filter((l) => /^\s+\S/.test(l) && !/^\s*(Please|Aborting|hint:)/.test(l))
+		.map((l) => l.trim());
+}
+
+/**
+ * Local delivery of one accepted repo: one squashed commit, then `git merge --ff-only <sha>` in the lead's folder (the only
+ * write there: no stash, reset, checkout or force). A refused fast-forward makes the job wait; a moved branch is rebased again.
+ */
+async function deliverLocal(job: Job, repo: RepoState, ctx: StepCtx, attempt: number): Promise<Outcome | undefined> {
+	const to = repo.deliverTo!;
+	if (ctx.stopped() || !ctx.isOwner()) return { kind: "stopped" };
+	const sq = await squash(job, repo, ctx);
+	if ("error" in sq) return { kind: "error", error: sq.error };
+	ctx.save(job);
+	const on = await currentBranch(ctx.run, to.folder);
+	if (on !== to.branch) return { kind: "waiting", note: `your folder ${to.folder} has ${on ? `branch ${on}` : "a detached HEAD"} checked out, not ${to.branch}; check out ${to.branch} there, then relay_deliver ${job.id}`, wake: true };
+	if (!(await isAncestor(ctx.run, to.folder, to.branch, sq.sha))) {
+		// the branch moved since the rebase: rebase again
+		if (attempt < 3) return { kind: "retry" };
+		return { kind: "waiting", note: `${to.branch} in ${to.folder} keeps moving; relay retries`, wake: true };
+	}
+	const ff = await ctx.run("git", ["merge", "--ff-only", sq.sha], to.folder);
+	if (ff.code !== 0) {
+		const files = overwrittenFiles(`${ff.stderr}\n${ff.stdout}`);
+		if (files.length) return { kind: "waiting", note: `your folder has conflicting uncommitted changes: ${files.join(", ")}`, wake: true };
+		if (!(await isAncestor(ctx.run, to.folder, to.branch, sq.sha)) && attempt < 3) return { kind: "retry" };
+		return { kind: "waiting", note: `git merge --ff-only in ${to.folder} failed: ${firstLine(ff.stderr || ff.stdout)}`, wake: true };
+	}
+	repo.merged = true;
+	repo.deliveredSha = sq.sha;
+	ctx.save(job);
+	ctx.log("delivered", `${repo.key} -> ${to.folder} (${to.branch}) ${sq.sha.slice(0, 10)}`);
+	return undefined;
+}
+
 export const deliverStep: Step = {
 	name: "deliver",
 	async run(job, ctx) {
@@ -260,6 +349,22 @@ export const deliverStep: Step = {
 		}
 		let out: Outcome = { kind: "retry" };
 		for (let attempt = 1; out.kind === "retry"; attempt++) out = await deliverOnce(job, ctx, attempt);
+		if (out.kind === "waiting") {
+			// once per distinct note: a wake (the lead tells the user) or a notice
+			const fresh = job.waiting?.note !== out.note;
+			job.waiting = { note: out.note };
+			ctx.save(job);
+			if (fresh) {
+				ctx.log("waiting", out.note);
+				if (out.wake) ctx.wake(`relay job ${job.id} is waiting: ${out.note}\nTell the user; relay retries after your turns, and relay_deliver ${job.id} retries now.`);
+				else ctx.notify(`relay job ${job.id} is waiting: ${out.note}`);
+			}
+			return "wait";
+		}
+		if (job.waiting) {
+			delete job.waiting;
+			ctx.save(job);
+		}
 		if (out.kind === "done") return "report";
 		if (out.kind === "stopped") return ctx.isOwner() ? "report" : "wait"; // a lead that lost the job writes nothing
 		if (out.kind === "amended") return backToWork(job, ctx, job.lastVerdict?.briefVersion ?? job.briefVersion);

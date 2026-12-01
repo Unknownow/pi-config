@@ -6,9 +6,12 @@
  * - not merged, set still there: the set and its branch are reused (remoteBranch and remotePushed stay, so the push updates the same PR)
  * - not merged, set gone: a new set `<id>-f<N>` from origin/<remoteBranch> (or the local job branch); remoteBranch and remotePushed stay
  * - merged: a new set `<id>-f<N>` from origin/<target>, a new branch and no remoteBranch: delivery opens a new PR; the old set gets W2 without force
+ * - local delivery: origin is never read; a merged (delivered) job starts at the current head of `deliverTo.branch`, and the old
+ *   set is removed by the cleanup rule (forced only when every squashed commit is on the lead's branch)
  */
 
 import * as fs from "node:fs";
+import { isLocal, removeDeliveredSet } from "../delivery.ts";
 import { gitOut } from "../sh.ts";
 import type { Job } from "../job.ts";
 import type { Step, StepCtx } from "../types.ts";
@@ -42,8 +45,19 @@ export const followupStep: Step = {
 		if (allMerged || !setPresent) {
 			const name = `${job.id}-f${n}`;
 			const bases: Record<string, string> = {};
+			const oldBranches = job.repos.map((r) => r.branch);
+			const heads = new Map<string, string>();
 			for (const r of job.repos) {
-				await ctx.run("git", ["fetch", "origin"], r.main);
+				if (isLocal(r) && allMerged) {
+					// the head of the lead's branch, which holds the delivered commit
+					const to = r.deliverTo!;
+					const head = await gitOut(ctx.run, to.folder, ["rev-parse", "--verify", `refs/heads/${to.branch}`]).catch(() => "");
+					if (!head) return fail(`branch ${to.branch} not found in ${to.folder}`);
+					heads.set(r.main, head);
+					bases[r.main] = head;
+					continue;
+				}
+				if (!isLocal(r)) await ctx.run("git", ["fetch", "origin"], r.main);
 				if (allMerged) bases[r.main] = `origin/${r.target}`;
 				else if (r.remoteBranch && (await refExists(ctx, r.main, `origin/${r.remoteBranch}`))) bases[r.main] = `origin/${r.remoteBranch}`;
 				else if (await refExists(ctx, r.main, r.branch)) bases[r.main] = r.branch;
@@ -60,7 +74,7 @@ export const followupStep: Step = {
 				r.branch = reply.branch;
 				delete r.leadEdits;
 				if (allMerged) {
-					r.base = await gitOut(ctx.run, r.main, ["rev-parse", `origin/${r.target}`]).catch(() => r.base);
+					r.base = heads.get(r.main) ?? (await gitOut(ctx.run, r.main, ["rev-parse", `origin/${r.target}`]).catch(() => r.base));
 					delete r.remoteBranch;
 					delete r.remotePushed;
 					delete r.pr;
@@ -71,8 +85,8 @@ export const followupStep: Step = {
 			job.cwd = reply.cwd;
 			job.set = name;
 			if (allMerged && setPresent) {
-				const rm = await ctx.wt.remove({ name: oldSet });
-				const msg = "error" in rm ? `old set ${oldSet} kept: ${rm.error}` : rm.kept.length ? `old set ${oldSet} removed, branches kept: ${rm.kept.join(", ")}` : "";
+				const rm = await removeDeliveredSet(ctx.run, ctx.wt, oldSet, job.repos, oldBranches);
+				const msg = !rm.removed ? `old ${rm.note}` : rm.note ? `old set ${oldSet} removed, ${rm.note}` : "";
 				if (msg) {
 					job.notes.push(msg);
 					ctx.notify(`relay job ${job.id}: ${msg}`);

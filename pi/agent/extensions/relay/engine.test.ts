@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { test } from "node:test";
 import { AGENTS_EXTENSION, FORWARD_EXTENSION } from "../agents/api.ts";
-import { listJobs, readJob } from "./job.ts";
+import { emptyJob, listJobs, readJob, writeJob } from "./job.ts";
 import { git } from "./test/helpers.ts";
 import { brief, waitFor, world } from "./test/env.ts";
 
@@ -355,6 +355,247 @@ test("merge no in the brief keeps the PR-only behaviour under the default", asyn
 		if (!("id" in b)) throw new Error(JSON.stringify(b));
 		const jb = await finish(w, b.id);
 		assert.notEqual(jb.job.repos[0].merged, true);
+	} finally {
+		w.end();
+	}
+});
+
+// ---------------------------------------------------------------------------------------------- local delivery
+
+const isJobDir = (n: string) => /^r[0-9a-z]{6}$/.test(n);
+const jobDirs = (w: ReturnType<typeof world>) => (fs.existsSync(w.jobRoot) ? fs.readdirSync(w.jobRoot).filter(isJobDir) : []);
+const commitFile = (dir: string, file: string, content: string, msg: string) => {
+	fs.writeFileSync(path.join(dir, file), content);
+	git(dir, "add", "-A");
+	git(dir, "commit", "-q", "-m", msg);
+};
+
+test("local delivery: the set starts at the lead's local branch head; after PASS one squashed commit is fast-forwarded onto it, origin is untouched, the set is removed (forced only after the check) and the job branch deleted", async () => {
+	const w = world({ delivery: { mode: "local" } });
+	try {
+		// a local commit origin does not have: the job starts on top of it
+		commitFile(w.repo, "local.txt", "l\n", "local only");
+		const head = git(w.repo, "rev-parse", "main");
+		const origin = git(w.bare, "rev-parse", "main");
+		let id = "";
+		const removes: { force?: boolean; onBranch: boolean }[] = [];
+		const remove = w.wt.remove;
+		w.wt.remove = async (req) => {
+			const sha = readJob(path.join(w.jobRoot, id))?.repos[0]?.deliveredSha;
+			const onBranch = !!sha && git(w.repo, "branch", "--contains", sha).includes("main");
+			removes.push({ force: req.force, onBranch });
+			return remove(req);
+		};
+		w.write({ worker: [{ write: [{ file: "greeting.txt", content: "hello\n" }], done: "ok" }], judge: [PASS] });
+		const r = await w.engine.dispatch({ brief: brief({ repo: w.repo, authority: { merge: "no" } }) });
+		assert.ok("id" in r, JSON.stringify(r));
+		if (!("id" in r)) return;
+		id = r.id;
+		const jr = await finish(w, r.id);
+		const job = readJob(jr.dir)!;
+		assert.equal(job.state, "done", job.endReason);
+		const repo = job.repos[0];
+		assert.equal(w.wtCalls.create[0].bases[w.repo], head, "the base is the local head, not origin/main");
+		assert.equal(repo.delivery, "local");
+		assert.deepEqual(repo.deliverTo, { folder: w.repo, branch: "main" });
+		assert.equal(git(w.repo, "rev-parse", "main"), repo.deliveredSha);
+		assert.equal(git(w.repo, "rev-parse", "main~1"), head, "one squashed commit");
+		assert.equal(git(w.repo, "log", "-1", "--format=%s|%b", "main"), `${job.title}|relay job ${r.id}`);
+		assert.equal(fs.readFileSync(path.join(w.repo, "greeting.txt"), "utf8"), "hello\n");
+		assert.equal(repo.merged, true);
+		assert.equal(git(w.bare, "rev-parse", "main"), origin, "nothing pushed to origin");
+		assert.equal(git(w.bare, "branch", "--list", `wt/${r.id}`), "");
+		assert.deepEqual(removes, [{ force: true, onBranch: true }], "force only after the check passed");
+		assert.equal(git(w.repo, "branch", "--list", `wt/${r.id}`), "", "the job branch is deleted");
+		assert.match(fs.readFileSync(path.join(jr.dir, "report.md"), "utf8"), /delivered to .+ \(main\), commit [0-9a-f]{10}/);
+		assert.ok(w.wakes.some((x) => /1\/1 repo\(s\) delivered locally/.test(x)), w.wakes.join(" | "));
+		assert.ok(!job.notes.some((n) => /branches kept/.test(n)), job.notes.join("\n"));
+	} finally {
+		w.end();
+	}
+});
+
+test("local dispatch refuses a branch mismatch, a detached HEAD and foreign uncommitted changes before anything is created; the lead's own edits and allowDirty let it through", async () => {
+	const w = world({ delivery: { mode: "local" } });
+	try {
+		w.write({ worker: [{ hang: true }] });
+		const text = brief({ repo: w.repo });
+		git(w.repo, "checkout", "-q", "-b", "feature");
+		let r = await w.engine.dispatch({ brief: text });
+		assert.ok("error" in r && /names branch main, but .+ has feature checked out/.test(r.error), JSON.stringify(r));
+		git(w.repo, "checkout", "-q", "--detach");
+		r = await w.engine.dispatch({ brief: text });
+		assert.ok("error" in r && /detached HEAD/.test(r.error), JSON.stringify(r));
+		git(w.repo, "checkout", "-q", "main");
+		fs.writeFileSync(path.join(w.repo, "a.txt"), "user change\n");
+		fs.writeFileSync(path.join(w.repo, "notes.txt"), "n\n");
+		r = await w.engine.dispatch({ brief: text });
+		assert.ok("error" in r, JSON.stringify(r));
+		if (!("error" in r)) return;
+		assert.match(r.error, /uncommitted changes the lead did not make; they would move into the job; tell the user before dispatching/);
+		assert.match(r.error, /a\.txt/);
+		assert.match(r.error, /notes\.txt/);
+		// the lead edited a.txt itself: only notes.txt is foreign
+		r = await w.engine.dispatch({ brief: text, leadEdited: [path.join(w.repo, "a.txt")] });
+		assert.ok("error" in r && /notes\.txt/.test(r.error) && !/a\.txt/.test(r.error), JSON.stringify(r));
+		assert.deepEqual(jobDirs(w), [], "nothing was created");
+		assert.equal(w.wtCalls.create.length, 0);
+		// the user agreed: every uncommitted change moves into the job, as before
+		r = await w.engine.dispatch({ brief: text, allowDirty: true });
+		assert.ok("id" in r, JSON.stringify(r));
+		if (!("id" in r)) return;
+		const jr = w.engine.get(r.id)!;
+		await waitFor(() => jr.job.state === "working", 30_000, "the worker");
+		assert.equal(git(w.repo, "status", "--porcelain"), "", "the lead's folder is clean");
+		assert.equal(fs.readFileSync(path.join(jr.job.repos[0].worktree, "notes.txt"), "utf8"), "n\n");
+		await w.engine.stop(r.id);
+	} finally {
+		w.end();
+	}
+});
+
+test("local delivery waits on conflicting uncommitted changes in the lead's folder, wakes the lead once, and retryWaiting delivers once the folder is clean", async () => {
+	const w = world({ delivery: { mode: "local" } });
+	try {
+		w.write({ worker: [{ write: [{ file: "a.txt", content: "job\n" }], done: "ok" }], judge: [{ text: PASS, delayMs: 1500 }] });
+		const r = await w.engine.dispatch({ brief: brief({ repo: w.repo }) });
+		assert.ok("id" in r, JSON.stringify(r));
+		if (!("id" in r)) return;
+		const jr = w.engine.get(r.id)!;
+		await waitFor(() => jr.job.state === "working", 30_000, "the worker");
+		// the user changes a.txt after the dispatch (the snapshot is taken)
+		fs.writeFileSync(path.join(w.repo, "a.txt"), "user dirty\n");
+		const waitWake = /relay job r[0-9a-z]{6} is waiting: your folder has conflicting uncommitted changes: a\.txt/;
+		await waitFor(() => w.wakes.some((x) => waitWake.test(x)), 60_000, "the waiting wake");
+		await waitFor(() => !jr.driving, 10_000, "the deliver step to park");
+		assert.equal(jr.job.state, "delivering");
+		assert.equal(jr.ended, false);
+		assert.equal(fs.readFileSync(path.join(w.repo, "a.txt"), "utf8"), "user dirty\n", "untouched");
+		assert.deepEqual(await w.engine.retryWaiting(), [r.id]);
+		assert.equal(jr.job.state, "delivering", "still dirty: still waiting");
+		assert.equal(w.wakes.filter((x) => waitWake.test(x)).length, 1, "one wake per note");
+		git(w.repo, "checkout", "--", "a.txt");
+		await w.engine.retryWaiting();
+		await finish(w, r.id);
+		assert.equal(readJob(jr.dir)?.state, "done");
+		assert.equal(fs.readFileSync(path.join(w.repo, "a.txt"), "utf8"), "job\n");
+		assert.equal(readJob(jr.dir)?.waiting, undefined);
+	} finally {
+		w.end();
+	}
+});
+
+test("local restack: a dependent stacked on a local predecessor's job branch waits until the predecessor's commit is on the lead's branch, then is rebased --onto it and delivered", async () => {
+	const w = world({ delivery: { mode: "local" } });
+	try {
+		// the predecessor: a local job that passed and is delivering (another lead's); its job branch holds one commit
+		const pid = "rpred01";
+		const tmpWt = path.join(w.sets, "pred");
+		git(w.repo, "worktree", "add", "-q", "-b", `wt/${pid}`, tmpWt, "main");
+		commitFile(tmpWt, "pred.txt", "p\n", "pred work");
+		git(w.repo, "worktree", "remove", "--force", tmpWt);
+		const predHead = git(w.repo, "rev-parse", `wt/${pid}`);
+		const pred = emptyJob(pid, "pred", pid, "normal", { wallMs: 1e9, tokens: 1e9 });
+		pred.state = "delivering";
+		pred.repos = [{ key: w.repo, main: w.repo, worktree: tmpWt, target: "main", base: git(w.repo, "rev-parse", "main"), branch: `wt/${pid}`, delivery: "local", deliverTo: { folder: w.repo, branch: "main" } }];
+		writeJob(path.join(w.jobRoot, pid), pred);
+
+		w.write({ worker: [{ write: [{ file: "greeting.txt", content: "hello\n" }], done: "ok" }], judge: [PASS] });
+		const r = await w.engine.dispatch({ brief: brief({ repo: w.repo, extra: `\n## Depends on\n${pid}\n` }) });
+		assert.ok("id" in r, JSON.stringify(r));
+		if (!("id" in r)) return;
+		const jr = w.engine.get(r.id)!;
+		await waitFor(() => w.notices.some((n) => n.includes(`${r.id} is waiting: stacked on job ${pid}`)), 60_000, "the stacked wait");
+		await waitFor(() => !jr.driving, 10_000, "the deliver step to park");
+		assert.equal(w.wtCalls.create[0].bases[w.repo], predHead, "starts at the predecessor's local job branch head");
+		assert.equal(jr.job.repos[0].stackedOn?.head, predHead);
+		assert.equal(jr.job.state, "delivering");
+		assert.ok(!w.wakes.some((x) => /is waiting/.test(x)), "a stacked wait is a notice, not a wake");
+
+		// the predecessor is delivered: the lead's branch moved on, then took the predecessor's squashed commit
+		commitFile(w.repo, "other.txt", "o\n", "lead work");
+		git(w.repo, "cherry-pick", predHead);
+		const squashed = git(w.repo, "rev-parse", "main");
+		assert.notEqual(squashed, predHead);
+		pred.state = "done";
+		pred.repos[0].merged = true;
+		pred.repos[0].deliveredSha = squashed;
+		writeJob(path.join(w.jobRoot, pid), pred);
+
+		await w.engine.retryWaiting();
+		await finish(w, r.id);
+		const job = readJob(jr.dir)!;
+		assert.equal(job.state, "done", job.endReason);
+		assert.equal(job.repos[0].stackedOn, undefined, "stackedOn is dropped");
+		assert.equal(git(w.repo, "rev-parse", "main"), job.repos[0].deliveredSha);
+		assert.equal(git(w.repo, "rev-parse", "main~1"), squashed, "one commit on top of the predecessor's");
+		assert.equal(git(w.repo, "show", "main:greeting.txt"), "hello");
+		assert.equal(git(w.repo, "show", "main:pred.txt"), "p");
+		assert.equal(git(w.repo, "show", "main:other.txt"), "o");
+		assert.equal(git(w.repo, "diff", "--name-only", "main~1", "main"), "greeting.txt", "the predecessor's commit is not replayed");
+	} finally {
+		w.end();
+	}
+});
+
+test("remote delivery is chosen by Authority merge: yes (main) and by the repo's delivery remote; other merge text stays local", async () => {
+	for (const [name, merge, perRepo] of [
+		["authority", "yes (main)", false],
+		["per-repo", "n/a", true],
+		["other text", "yes (fast-forward to main)", false],
+	] as const) {
+		const w = world({ delivery: { mode: "local" } });
+		try {
+			if (perRepo) w.cfg.repos[w.repo] = { delivery: "remote" };
+			const before = git(w.repo, "rev-parse", "main");
+			const origin = git(w.bare, "rev-parse", "main");
+			w.write({ worker: [{ write: [{ file: "greeting.txt", content: "hello\n" }], done: "ok" }], judge: [PASS] });
+			const r = await w.engine.dispatch({ brief: brief({ repo: w.repo, authority: { merge } }) });
+			assert.ok("id" in r, JSON.stringify(r));
+			if (!("id" in r)) return;
+			const jr = await finish(w, r.id);
+			const repo = readJob(jr.dir)!.repos[0];
+			assert.equal(repo.merged, true, name);
+			if (name === "other text") {
+				assert.equal(repo.delivery, "local", name);
+				assert.equal(git(w.bare, "rev-parse", "main"), origin, `${name}: nothing pushed`);
+				assert.equal(git(w.repo, "rev-parse", "main"), repo.deliveredSha, `${name}: delivered to the lead's branch`);
+			} else {
+				assert.equal(repo.delivery, "remote", name);
+				assert.equal(repo.deliverTo, undefined, name);
+				assert.equal(git(w.bare, "show", "main:greeting.txt"), "hello", `${name}: merged on origin`);
+				assert.equal(git(w.repo, "rev-parse", "main"), before, `${name}: the lead's branch is not touched`);
+			}
+		} finally {
+			w.end();
+		}
+	}
+});
+
+test("a follow-up on a locally delivered job starts at the current head of the lead's branch and is delivered locally again", async () => {
+	const w = world({ delivery: { mode: "local" } });
+	try {
+		w.write({ worker: [{ write: [{ file: "greeting.txt", content: "hello\n" }], done: "ok" }, { write: [{ file: "more.txt", content: "more\n" }], done: "more" }], judge: [PASS, PASS] });
+		const r = await w.engine.dispatch({ brief: brief({ repo: w.repo }) });
+		assert.ok("id" in r, JSON.stringify(r));
+		if (!("id" in r)) return;
+		await finish(w, r.id);
+		// the lead works on after the delivery
+		commitFile(w.repo, "lead2.txt", "l\n", "lead after");
+		const head2 = git(w.repo, "rev-parse", "main");
+		const f = await w.engine.followup(r.id, "add more.txt");
+		assert.ok("ok" in f, JSON.stringify(f));
+		const jr = await finish(w, r.id);
+		const job = readJob(jr.dir)!;
+		assert.equal(job.state, "done", job.endReason);
+		const create = w.wtCalls.create.find((c) => c.name === `${r.id}-f1`);
+		assert.equal(create?.bases[w.repo], head2, "the new set starts at the lead's branch head, not origin/main");
+		assert.deepEqual(job.repos[0].deliverTo, { folder: w.repo, branch: "main" });
+		assert.equal(job.repos[0].delivery, "local");
+		assert.equal(git(w.repo, "rev-parse", "main~1"), head2);
+		assert.equal(git(w.repo, "rev-parse", "main"), job.repos[0].deliveredSha);
+		assert.equal(git(w.repo, "show", "main:more.txt"), "more");
+		assert.equal(git(w.repo, "branch", "--list", `wt/${r.id}-f1`), "", "the follow-up's job branch is deleted too");
 	} finally {
 		w.end();
 	}

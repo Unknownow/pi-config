@@ -119,7 +119,8 @@ test("the lead's own gh pr merge and git push are logged, never blocked", async 
 	cleanup(dir);
 });
 
-for (const setName of ["r1a2b3c", "myset"]) test(`in a ${setName} set session: edit is never refused, go passes through, relay_dispatch is refused, no engine is started`, async () => {
+/** A set folder `<tmp>/<name>` that is a git repo on main with one commit, a `.pi-set.json` and 5 uncommitted files of 50 lines. */
+function setRepo(setName: string): { root: string; set: string } {
 	const root = tmpDir();
 	const set = path.join(root, setName);
 	fs.mkdirSync(set, { recursive: true });
@@ -131,6 +132,12 @@ for (const setName of ["r1a2b3c", "myset"]) test(`in a ${setName} set session: e
 	git(set, "add", "-A");
 	git(set, "commit", "-q", "-m", "i");
 	for (const f of ["a", "b", "c", "d", "e"]) w(set, `${f}2.txt`, "x\n".repeat(50));
+	return { root, set };
+}
+
+test("in a relay job's set (r1a2b3c, with its job folder in the store): edit is never refused, go passes through, relay_dispatch is refused, no engine is started", async () => {
+	const { root, set } = setRepo("r1a2b3c");
+	fs.mkdirSync(path.join(set, ".git", "pi", "relay", "r1a2b3c"), { recursive: true });
 	const r = relayOn(makeBus(), set);
 	const ctx = fakeCtx(set);
 	assert.equal(await edit(r, path.join(set, "z.txt"), ctx), undefined);
@@ -140,6 +147,27 @@ for (const setName of ["r1a2b3c", "myset"]) test(`in a ${setName} set session: e
 	assert.equal(r.lead.engine(), undefined);
 	assert.equal(r.lead.scans(), 0, "a job-set session never scans for jobs to adopt");
 	cleanup(root);
+});
+
+test("in a user's worktree set (myset): lead mode is on; the edit budget holds, go is the kickoff, dispatch runs its checks", async () => {
+	const { root, set } = setRepo("myset");
+	const r = relayOn(makeBus(), set);
+	const ctx = fakeCtx(set);
+	try {
+		assert.equal((await input(r, "go", ctx)).action, "transform");
+		assert.equal(r.lead.act.mode, "on");
+		const refused = await edit(r, path.join(set, "z.txt"), ctx);
+		assert.equal(refused.block, true, "the edit budget applies in a user's set");
+		// the uncommitted files were not made by the lead's edit or write: local delivery refuses to move them silently
+		const res = await r.tools.get("relay_dispatch").execute("id", { brief: brief({ repo: set }) }, undefined, undefined, ctx);
+		assert.match(res.content[0].text, /uncommitted changes the lead did not make; they would move into the job; tell the user before dispatching/);
+		assert.match(res.content[0].text, /a2\.txt/);
+		assert.notEqual(r.lead.engine(), undefined);
+		assert.deepEqual(listJobs(path.join(set, ".git", "pi", "relay")), [], "nothing was created");
+	} finally {
+		await r.hooks.get("session_shutdown")!({}, ctx);
+		cleanup(root);
+	}
 });
 
 test("relay_dispatch outside a git repo is refused", async () => {

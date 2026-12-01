@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type CodeMapEntry, parseBrief } from "../brief.ts";
 import { repoPolicy } from "../config.ts";
+import { deliveryMode, isLocal, localTargetProblem } from "../delivery.ts";
 import { snapshotByRepo, writeFilesGuard } from "../files.ts";
 import { gitOut } from "../sh.ts";
 import { applySnapshot, dropSnapshotBranch, revertSnapshotted, snapshotEdits } from "../snapshot.ts";
@@ -120,11 +121,19 @@ export const dispatchStep: Step = {
 		};
 		const parsed = parseBrief(ctx.brief());
 		if ("errors" in parsed) return fail(`brief unreadable: ${parsed.errors.join("; ")}`);
-		const tops: { key: string; main: string; target: string }[] = [];
+		const tops: { key: string; main: string; target: string; local: boolean; head?: string }[] = [];
 		for (const t of parsed.targets) {
 			const main = await resolveRepo(ctx, t.repo);
 			if (!main) return fail(`Targets: "${t.repo}" is not a git repo (a folder, or the name of the lead's repo or an added folder)`);
-			tops.push({ key: t.repo, main, target: t.branch });
+			// local delivery: the set starts at the head of the branch checked out in the lead's folder (engine.dispatch checked it; a queued job checks again)
+			const local = (await deliveryMode(ctx.run, ctx.cfg, main, parsed.authority.merge)) === "local";
+			if (local) {
+				const problem = await localTargetProblem(ctx.run, t.repo, main, t.branch);
+				if (problem) return fail(problem);
+			}
+			const head = local ? await gitOut(ctx.run, main, ["rev-parse", "--verify", `refs/heads/${t.branch}`]).catch(() => "") : undefined;
+			if (local && !head) return fail(`Targets: branch ${t.branch} not found in ${t.repo}`);
+			tops.push({ key: t.repo, main, target: t.branch, local, ...(head ? { head } : {}) });
 		}
 
 		// a stacked job starts each repo at the head of its predecessor's pushed branch (D17); a merged predecessor means a plain start
@@ -134,6 +143,14 @@ export const dispatchStep: Step = {
 		for (const t of tops) {
 			const pr = pred?.repos.find((x) => same(x.main, t.main));
 			if (!pred || !pr || pr.merged || (pr.mergedBefore && !pr.remoteBranch)) continue;
+			if (isLocal(pr) !== t.local) return fail(`Depends on: predecessor ${pred.id} is delivered ${isLocal(pr) ? "locally" : "remotely"} in ${t.key} and this job ${t.local ? "locally" : "remotely"}; dispatch it after ${pred.id} is delivered`);
+			if (t.local) {
+				// a local predecessor has no pushed branch: the dependent starts at the head of its local job branch
+				const head = await gitOut(ctx.run, t.main, ["rev-parse", "--verify", `refs/heads/${pr.branch}`]).catch(() => "");
+				if (!head) return fail(`Depends on: the job branch ${pr.branch} of predecessor ${pred.id} was not found in ${t.key}`);
+				stacked.set(t.main, { job: pred.id, branch: pr.branch, head });
+				continue;
+			}
 			// never a quiet plain start: the dependent would not sit on its predecessor's work
 			if (!pr.remoteBranch || !pr.remotePushed) return fail(`Depends on: predecessor ${pred.id} has not pushed its branch for ${t.key}`);
 			await ctx.run("git", ["fetch", "origin"], t.main);
@@ -151,7 +168,10 @@ export const dispatchStep: Step = {
 
 		// 5: the set
 		const bases: Record<string, string> = {};
-		for (const t of tops) bases[t.main] = `origin/${stacked.get(t.main)?.branch ?? t.target}`;
+		for (const t of tops) {
+			const st = stacked.get(t.main);
+			bases[t.main] = t.local ? (st?.head ?? t.head!) : `origin/${st?.branch ?? t.target}`;
+		}
 		const lead = ctx.folders().map(fwd);
 		const folders = lead.filter((f) => tops.some((t) => same(t.main, f)));
 		const reply = await ctx.wt.create({ name: job.set, bases, ...(folders.length ? { folders } : {}) });
@@ -171,8 +191,9 @@ export const dispatchStep: Step = {
 				return fail(`the set has no worktree for ${t.key}`);
 			}
 			const st = stacked.get(t.main);
-			const sha = st ? st.head : await gitOut(ctx.run, t.main, ["rev-parse", `origin/${t.target}`]).catch(() => "");
-			repos.push({ key: t.key, main: t.main, worktree: fwd(entry.cwd), target: t.target, base: sha, branch: reply.branch, ...(st ? { stackedOn: st } : {}), ...(snaps.get(t.main) ? { leadEdits: snaps.get(t.main)! } : {}) });
+			const sha = st ? st.head : t.local ? t.head! : await gitOut(ctx.run, t.main, ["rev-parse", `origin/${t.target}`]).catch(() => "");
+			const delivery = t.local ? { delivery: "local" as const, deliverTo: { folder: t.main, branch: t.target } } : { delivery: "remote" as const };
+			repos.push({ key: t.key, main: t.main, worktree: fwd(entry.cwd), target: t.target, base: sha, branch: reply.branch, ...delivery, ...(st ? { stackedOn: st } : {}), ...(snaps.get(t.main) ? { leadEdits: snaps.get(t.main)! } : {}) });
 		}
 		job.repos = repos;
 		ctx.save(job);
@@ -185,7 +206,7 @@ export const dispatchStep: Step = {
 				await ctx.wt.remove({ name: job.set, force: true });
 				await dropSnaps();
 				job.repos = [];
-				return fail(`the lead's edits do not apply on origin/${r.target} (${ap.conflicts.join(", ") || ap.error}); commit or rebase them first. The edits are untouched.`);
+				return fail(`the lead's edits do not apply on ${isLocal(r) ? r.target : `origin/${r.target}`} (${ap.conflicts.join(", ") || ap.error}); commit or rebase them first. The edits are untouched.`);
 			}
 		}
 
@@ -206,7 +227,7 @@ export const dispatchStep: Step = {
 		job.state = "working";
 		ctx.save(job);
 		await ctx.startWorker(job, { prompt: workerPrompt(ctx, job) });
-		ctx.log("dispatch", `set ${job.set}, ${repos.length} repo(s), worker started${stacked.size ? `, stacked on job ${job.dependsOn}` : ""}`);
+		ctx.log("dispatch", `set ${job.set}, ${repos.length} repo(s) (${repos.map((r) => `${r.key}: ${isLocal(r) ? `local to ${r.target}` : "remote"}`).join(", ")}), worker started${stacked.size ? `, stacked on job ${job.dependsOn}` : ""}`);
 		return "work";
 	},
 };

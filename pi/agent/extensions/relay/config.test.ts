@@ -117,3 +117,19 @@ test("worker.extensions is a list of paths", () => {
 	assert.deepEqual(bad.config.worker.extensions, []);
 	assert.equal(bad.warnings.length, 1);
 });
+
+test("delivery: defaults local/pr, explicit values, invalid values warn and fall back; per-repo delivery resolves like merge", () => {
+	assert.deepEqual(parseConfig({}).config.delivery, { mode: "local", finish: "pr" });
+	assert.deepEqual(parseConfig({ delivery: { mode: "remote", finish: "manual" } }).config.delivery, { mode: "remote", finish: "manual" });
+	const bad = parseConfig({ delivery: { mode: "push", finish: 3 }, repos: { "acme/app": { delivery: "github" } } });
+	assert.deepEqual(bad.config.delivery, { mode: "local", finish: "pr" });
+	assert.equal(bad.warnings.length, 3, bad.warnings.join("\n"));
+	assert.ok(bad.warnings.some((w) => /^delivery\.mode/.test(w)) && bad.warnings.some((w) => /^delivery\.finish/.test(w)) && bad.warnings.some((w) => /repos\.acme\/app\.delivery/.test(w)));
+	assert.equal(parseConfig({ delivery: "remote" }).warnings.length, 1);
+	const c = parseConfig({ repos: { "acme/app": { delivery: "remote" }, "D:/s/*": { merge: "pr-only" } } }).config;
+	assert.equal(repoPolicy(c, "/home/u/acme/app").delivery, "remote");
+	assert.equal(repoPolicy(c, "D:/s/x").delivery, "local", "a repo without the key uses delivery.mode");
+	const r = parseConfig({ delivery: { mode: "remote" }, repos: { "acme/app": { delivery: "local" } } }).config;
+	assert.equal(repoPolicy(r, "/else").delivery, "remote");
+	assert.equal(repoPolicy(r, "/x/acme/app").delivery, "local");
+});

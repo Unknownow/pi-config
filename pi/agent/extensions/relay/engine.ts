@@ -18,6 +18,7 @@ import { acquireLock, ADVISOR_CAP_ENV, costOf, forwardedServers, loadConfig as l
 import { ADVISOR_CAP, AGENTS_USAGE_FILE, advisorRunsUsed, draftCriticCost, readNewUsage } from "./usage.ts";
 import { AMENDMENT_CRITERIA, CRITIC_ABOUT } from "./reviews.ts";
 import { applySnapshot } from "./snapshot.ts";
+import { deliveryMode, foreignChanges, isLocal, localTargetProblem } from "./delivery.ts";
 import { dispatchStep, fwd, resolveRepo, same, workerPrompt } from "./steps/dispatch.ts";
 import { followupStep } from "./steps/followup.ts";
 import { deliverStep } from "./steps/deliver.ts";
@@ -242,12 +243,33 @@ export class Engine {
 		return undefined;
 	}
 
-	async dispatch(input: { brief: string; size?: Size; overrides?: Job["overrides"]; draft?: string }): Promise<{ id: string; state: JobState; queued: boolean } | { error: string }> {
+	/**
+	 * Local delivery's checks of the lead's folders, before anything is created: a detached HEAD, a Targets branch that is not the
+	 * one checked out, and (unless `allowDirty`) uncommitted files the lead did not edit in this session (`leadEdited`).
+	 */
+	private async localChecks(brief: Brief, leadEdited: string[], allowDirty: boolean): Promise<string | undefined> {
+		const ctx = { run: this.d.run, leadCwd: this.d.leadCwd, folders: this.d.folders };
+		const foreign: string[] = [];
+		for (const t of brief.targets) {
+			const main = await resolveRepo(ctx, t.repo);
+			if (!main) continue; // dispatchStep fails it
+			if ((await deliveryMode(this.d.run, this.cfg, main, brief.authority.merge)) !== "local") continue;
+			const problem = await localTargetProblem(this.d.run, t.repo, main, t.branch);
+			if (problem) return problem;
+			if (!allowDirty) for (const f of await foreignChanges(this.d.run, main, leadEdited)) foreign.push(brief.targets.length > 1 ? `${t.repo}: ${f}` : f);
+		}
+		if (foreign.length) return `uncommitted changes the lead did not make; they would move into the job; tell the user before dispatching (relay_dispatch with allowDirty: true once they agree):\n- ${foreign.join("\n- ")}`;
+		return undefined;
+	}
+
+	async dispatch(input: { brief: string; size?: Size; overrides?: Job["overrides"]; draft?: string; leadEdited?: string[]; allowDirty?: boolean }): Promise<{ id: string; state: JobState; queued: boolean } | { error: string }> {
 		const checked = checkBrief(input.brief);
 		if ("errors" in checked) return { error: `the brief is not complete:\n- ${checked.errors.join("\n- ")}` };
 		const brief = checked.brief;
 		const outside = await this.targetOutsideSession(brief);
 		if (outside) return { error: outside };
+		const local = await this.localChecks(brief, input.leadEdited ?? [], input.allowDirty === true);
+		if (local) return { error: local };
 		if (brief.dependsOn) {
 			const pred = this.peek(brief.dependsOn);
 			if (!pred) return { error: `Depends on: job "${brief.dependsOn}" is unknown (a job id of this repo)` };
@@ -323,7 +345,8 @@ export class Engine {
 		if (!p) return { stop: `predecessor ${id} was not found` };
 		if (p.state === "stopped" || p.state === "failed") return { stop: `predecessor ${id} ${p.state}${p.endReason ? `: ${p.endReason}` : ""}` };
 		if (p.state === "done") return "go";
-		if (p.state === "delivering" && p.repos.length && p.repos.every((r) => r.merged || r.remotePushed)) return "go";
+		// a local predecessor that passed has no pushed branch: the dependent starts at its local job branch
+		if (p.state === "delivering" && p.repos.length && p.repos.every((r) => r.merged || r.remotePushed || isLocal(r))) return "go";
 		return "wait";
 	}
 
@@ -460,6 +483,36 @@ export class Engine {
 		this.startQueued();
 		void this.cascade();
 		void this.restack().catch(() => undefined);
+		// a local dependent may wait for this job's delivery
+		void this.retryWaiting().catch(() => undefined);
+	}
+
+	/** Delivers again the jobs of this lead whose last delivery attempt ended `waiting` (a refused fast-forward, a predecessor not delivered yet); a moved branch is rebased again. */
+	async retryWaiting(): Promise<string[]> {
+		const out: string[] = [];
+		for (const jr of [...this.jobs.values()]) {
+			if (jr.ended || jr.driving || jr.lost || jr.job.state !== "delivering" || !jr.job.waiting) continue;
+			out.push(jr.job.id);
+			await this.drive(jr);
+		}
+		return out;
+	}
+
+	/** The unfinished jobs of this session that deliver into `folder` (or may: a job not set up yet whose Targets resolve to it). */
+	async busyFor(folder: string): Promise<string[]> {
+		const ctx = { run: this.d.run, leadCwd: this.d.leadCwd, folders: this.d.folders };
+		const out: string[] = [];
+		for (const jr of this.jobs.values()) {
+			const j = jr.job;
+			if (jr.ended || FINISHED.includes(j.state)) continue;
+			let hit = j.repos.some((r) => same(r.deliverTo?.folder ?? r.main, folder));
+			if (!hit && !j.repos.length) {
+				const p = parseBrief(fs.readFileSync(path.join(jr.dir, "brief.md"), "utf8"));
+				if (!("errors" in p)) for (const t of p.targets) if (!hit) hit = same((await resolveRepo(ctx, t.repo)) ?? "", folder);
+			}
+			if (hit) out.push(`${j.id} (${j.state}${j.waiting ? `, waiting: ${j.waiting.note}` : ""}): ${j.title}`);
+		}
+		return out;
 	}
 
 	// ------------------------------------------------------------------------------------------------ step context
@@ -1246,12 +1299,23 @@ export class Engine {
 		const main = await resolveRepo(ctx, folder);
 		if (!main) return { error: `"${folder}" is not a git repo` };
 		if (job.repos.some((r) => r.main.toLowerCase() === main.toLowerCase())) return { error: `repo ${folder} is already in job ${id}` };
-		await this.d.run("git", ["fetch", "origin"], main);
-		const base = (await this.d.run("git", ["rev-parse", `origin/${target}`], main)).stdout.trim();
-		if (!base) return { error: `origin/${target} not found in ${folder}` };
-		const r = await this.d.wt.addRepo({ name: job.set, folder: main, base: `origin/${target}` });
+		// the delivery mode as dispatch resolves it: local starts at the head of the branch checked out in the lead's folder
+		const parsed = parseBrief(fs.readFileSync(path.join(jr.dir, "brief.md"), "utf8"));
+		const local = (await deliveryMode(this.d.run, this.cfg, main, "errors" in parsed ? undefined : parsed.authority.merge)) === "local";
+		let base: string;
+		if (local) {
+			const problem = await localTargetProblem(this.d.run, folder, main, target);
+			if (problem) return { error: problem };
+			base = (await this.d.run("git", ["rev-parse", "--verify", `refs/heads/${target}`], main)).stdout.trim();
+			if (!base) return { error: `branch ${target} not found in ${folder}` };
+		} else {
+			await this.d.run("git", ["fetch", "origin"], main);
+			base = (await this.d.run("git", ["rev-parse", `origin/${target}`], main)).stdout.trim();
+			if (!base) return { error: `origin/${target} not found in ${folder}` };
+		}
+		const r = await this.d.wt.addRepo({ name: job.set, folder: main, base: local ? base : `origin/${target}` });
 		if ("error" in r) return { error: r.error };
-		const state: RepoState = { key: folder, main, worktree: r.path.split("\\").join("/"), target, base, branch: r.branch };
+		const state: RepoState = { key: folder, main, worktree: r.path.split("\\").join("/"), target, base, branch: r.branch, ...(local ? { delivery: "local" as const, deliverTo: { folder: main, branch: target } } : { delivery: "remote" as const }) };
 		job.repos.push(state);
 		// the worker guard's sensitive paths cover the new repo too
 		try {
@@ -1350,12 +1414,12 @@ export class Engine {
 		return rows
 			.map((jr) => {
 				const j = jr.job;
-				const files = j.repos.map((r) => `${r.key}${r.merged ? " (merged)" : r.pr ? ` (PR ${r.pr})` : ""}`).join(", ");
+				const files = j.repos.map((r) => `${r.key}${r.deliveredSha ? ` (delivered to ${r.deliverTo?.branch})` : r.merged ? " (merged)" : r.pr ? ` (PR ${r.pr})` : ""}`).join(", ");
 				const budget = `${Math.round(j.used.wallMs / 60_000)}/${Math.round(j.budget.wallMs / 60_000)} min, ${j.used.tokens}/${j.budget.tokens} tokens`;
 				const v = j.lastVerdict ? `${j.lastVerdict.verdict} (round ${j.lastVerdict.round}: ${j.lastVerdict.blockers}b ${j.lastVerdict.majors}m ${j.lastVerdict.minors}n)` : "none yet";
 				const lines = readLog(jr.dir, 5).map((l) => `    ${l.kind}: ${l.text}`).join("\n");
 				return `${j.id} [${j.state}] ${j.title}\n  repos: ${files || "-"}\n  round ${j.round + 1}, last verdict: ${v}\n  budget: ${budget}${j.paused ? `
-  paused: ${j.paused.why}` : ""}${j.endReason ? `\n  ended: ${j.endReason}` : ""}${j.notes.length ? `\n  notes: ${j.notes.slice(-3).join("; ")}` : ""}\n  log:\n${lines || "    -"}`;
+  paused: ${j.paused.why}` : ""}${j.waiting ? `\n  waiting: ${j.waiting.note}` : ""}${j.endReason ? `\n  ended: ${j.endReason}` : ""}${j.notes.length ? `\n  notes: ${j.notes.slice(-3).join("; ")}` : ""}\n  log:\n${lines || "    -"}`;
 			})
 			.join("\n\n");
 	}
