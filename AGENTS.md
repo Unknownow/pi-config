@@ -7,4 +7,4 @@
 
 ## Tests
 
-- Run tests only when the user asks; `node bin/test-all.js` runs every suite (a few minutes).
+- Run tests only when the user asks; `run_tests` with `all: true` runs every suite (a few minutes); people can still run `node bin/test-all.js`.

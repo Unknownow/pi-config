@@ -34,7 +34,7 @@ export function mergeAllowed(authority: AuthorityItem | undefined, hasApproval: 
 
 type Outcome = { kind: "amended" } | { kind: "done" } | { kind: "stopped" } | { kind: "fix"; reason: string } | { kind: "error"; error: string } | { kind: "retry" };
 
-async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): Promise<{ ok: true } | { ok: false; fix?: string; error?: string }> {
+async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): Promise<{ ok: true } | { ok: false; fix?: string; error?: string; stopped?: true }> {
 	const git = (...args: string[]) => ctx.run("git", args, repo.worktree);
 	const fetch = await git("fetch", "origin");
 	if (fetch.code !== 0) return { ok: false, error: `git fetch failed in ${repo.key}: ${firstLine(fetch.stderr)}` };
@@ -78,9 +78,19 @@ async function accept(job: Job, repo: RepoState, ctx: StepCtx, verify: string): 
 	if (newTree !== repo.judgedTree) {
 		// the rerun is opt-in (`verifyAfterRebase`); off, the command list is empty
 		const cmds = (ctx.cfg.verifyAfterRebase ? verifyCommands(verify, job.repos.map((r) => r.key)) : []).filter((c) => (c.repo ?? job.repos[0].key) === repo.key);
-		for (const c of cmds) {
-			const r = await ctx.shell(c.cmd, repo.worktree);
-			if (r.code !== 0) return { ok: false, fix: `After rebasing onto origin/${repo.target}, Verify failed in ${repo.key}: \`${c.cmd}\` exited ${r.code}.\n\n${r.out.slice(-3000)}` };
+		if (cmds.length) {
+			// the Verify run holds the machine-wide tests lock, as run_tests does
+			const waiting = setTimeout(() => ctx.log("tests-lock", "waiting for the tests lock"), 1000);
+			const lock = await ctx.lock("tests", ctx.signal).catch((e: unknown) => { if (ctx.stopped()) return undefined; throw e; }).finally(() => clearTimeout(waiting));
+			if (!lock) return { ok: false, stopped: true };
+			try {
+				for (const c of cmds) {
+					const r = await ctx.shell(c.cmd, repo.worktree);
+					if (r.code !== 0) return { ok: false, fix: `After rebasing onto origin/${repo.target}, Verify failed in ${repo.key}: \`${c.cmd}\` exited ${r.code}.\n\n${r.out.slice(-3000)}` };
+				}
+			} finally {
+				lock.release();
+			}
 		}
 		repo.passedViaRebase = { from: repo.judgedTree ?? "" };
 	}
@@ -152,6 +162,7 @@ async function deliverOnce(job: Job, ctx: StepCtx, attempt: number): Promise<Out
 		if (repo.merged) continue; // merged earlier in this delivery (a retry): its state is final
 		const a = await accept(job, repo, ctx, verify);
 		ctx.save(job);
+		if (!a.ok && a.stopped) return { kind: "stopped" };
 		if (!a.ok) return a.fix ? { kind: "fix", reason: a.fix } : { kind: "error", error: a.error ?? "delivery failed" };
 	}
 	if (ctx.stopped()) return { kind: "stopped" };

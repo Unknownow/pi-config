@@ -81,7 +81,7 @@ export class Cap {
 	problem(): string | undefined {
 		const { used, allowed } = this.state();
 		if (used < allowed) return undefined;
-		if (this.jobDir) return `test-run cap reached (${used} of ${allowed}): call ask_lead with approval {category: "tests", item: "<N> more runs", why: "<which tests, why more runs are needed>"}. If ask_lead refuses the category, or you do not need more runs, report_done and list what is unverified.`;
+		if (this.jobDir) return `test-run cap reached (${used} of ${allowed}): call ask_lead with approval {category: "tests", item: "<N> more runs", why: "<which tests, why more runs are needed>"}, or report_done and list what is unverified.`;
 		return `test-run cap reached (${used} of ${allowed}): stop running tests and report to the user what is unverified.`;
 	}
 }
