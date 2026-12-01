@@ -165,16 +165,17 @@ test("a stop while the critic checks a restart wins: the restart is refused, the
 });
 
 test("an amendment after PASS holds delivery: nothing merges until the new version is judged", async () => {
-	let pushing: (() => void) | undefined;
-	const slow = new Promise<void>((r) => (pushing = r));
+	let pushStarted = false;
+	let release!: () => void;
+	const gate = new Promise<void>((r) => (release = r));
+	let firstPush = true;
 	const w = world({}, undefined, {
 		run: async (c, a, d, o) => {
-			// the first push of the job branch is slow: the amendment arrives while delivery is in progress
-			if (c === "git" && a[0] === "push" && pushing) {
-				const go = pushing;
-				pushing = undefined;
-				go();
-				await new Promise((r) => setTimeout(r, 1500));
+			// the first push of the job branch waits on the test's gate: the amendment arrives while delivery is in progress
+			if (c === "git" && a[0] === "push" && firstPush) {
+				firstPush = false;
+				pushStarted = true;
+				await gate;
 			}
 			return run(c, a, d, o);
 		},
@@ -183,9 +184,12 @@ test("an amendment after PASS holds delivery: nothing merges until the new versi
 		w.write({ worker: [turn("greeting.txt"), turn("second.txt", "two" + nl)], judge: [PASS, PASS] });
 		const mainBefore = git(w.bare!, "rev-parse", "main");
 		const id = await start(w, { authority: { merge: "yes (ff)" } });
-		await slow;
+		await waitFor(() => pushStarted, 30_000, "the first push");
 		const r = await w.engine.send(id, "also add second.txt", "steer");
 		assert.ok("ok" in r, JSON.stringify(r));
+		assert.equal(r.version, 2);
+		assert.equal(w.engine.get(id)!.job.briefVersion, 2);
+		release();
 		await waitFor(() => w.notices.some((n) => /amended/.test(n)), 30_000, "the hold");
 		assert.equal(git(w.bare!, "rev-parse", "main"), mainBefore, "nothing merged while the amendment was unjudged");
 		const jr = await ended(w, id);
@@ -194,6 +198,7 @@ test("an amendment after PASS holds delivery: nothing merges until the new versi
 		assert.equal(git(w.bare!, "show", "main:second.txt"), "two");
 		assert.equal(git(w.bare!, "show", "main:greeting.txt"), "hello");
 	} finally {
+		release();
 		w.end();
 	}
 });
