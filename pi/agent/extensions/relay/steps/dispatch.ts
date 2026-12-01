@@ -2,7 +2,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { parseBrief } from "../brief.ts";
+import { type CodeMapEntry, parseBrief } from "../brief.ts";
 import { repoPolicy } from "../config.ts";
 import { snapshotByRepo, writeFilesGuard } from "../files.ts";
 import { gitOut } from "../sh.ts";
@@ -43,12 +43,58 @@ This job's repos; change files only in these worktrees.
 ${lines.join("\n")}`;
 }
 
+/** Lines `start`-`end` of `rel` under `root` (numbered `NNNN| `), or why they cannot be shown: a missing file (or one outside `root`), or a range past the end. */
+export function readCodeRange(root: string, rel: string, start: number, end: number): { lines: string[] } | { problem: string } {
+	const full = path.resolve(root, rel);
+	const inside = path.relative(path.resolve(root), full);
+	if (inside.startsWith("..") || path.isAbsolute(inside)) return { problem: "(not found)" };
+	let text: string;
+	try {
+		if (!fs.statSync(full).isFile()) return { problem: "(not found)" };
+		text = fs.readFileSync(full, "utf8");
+	} catch {
+		return { problem: "(not found)" };
+	}
+	const all = text.split(/\r?\n/);
+	if (all.at(-1) === "") all.pop();
+	if (end > all.length) return { problem: `(file has ${all.length} lines)` };
+	return { lines: all.slice(start - 1, end).map((l, i) => `${String(start + i).padStart(4)}| ${l}`) };
+}
+
+/** The repo of `job` a Code map prefix names (its key or the key's folder name, case-insensitive, as a scoped Files glob); no prefix: the first repo. */
+function codeMapRepo(job: Job, prefix: string | undefined): RepoState | undefined {
+	if (prefix === undefined) return job.repos[0];
+	const slash = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+	const r = slash(prefix);
+	return job.repos.find((x) => {
+		const k = slash(x.key);
+		return r === k || r === k.slice(k.lastIndexOf("/") + 1);
+	});
+}
+
+/** The "Code map (preloaded)" block: each entry's lines, read from its repo's worktree now. */
+export function codeMapBlock(job: Job, entries: CodeMapEntry[]): string {
+	const parts = entries.map((e) => {
+		const head = `### ${e.path}:${e.start}-${e.end}${e.note ? ` ${e.note}` : ""}`;
+		const repo = codeMapRepo(job, e.repo);
+		if (!repo) return `${head}\n(repo ${e.repo} not in this job)`;
+		const r = readCodeRange(repo.worktree, e.path, e.start, e.end);
+		return `${head}${job.repos.length > 1 ? ` (${repo.key})` : ""}\n${"problem" in r ? r.problem : r.lines.join("\n")}`;
+	});
+	return `## Code map (preloaded)
+
+The lead read these ranges from your worktree; read from here instead of opening the files again.
+
+${parts.join("\n\n")}`;
+}
+
 /** The first prompt of a worker session: its rules, the job, the current brief; `extra` says why the session is new (a restart, a re-plan, a follow-up). */
 export function workerPrompt(ctx: Pick<StepCtx, "relayDir" | "brief">, job: Job, extra?: string): string {
 	const rules = fs.readFileSync(path.join(ctx.relayDir, "prompts", "worker.md"), "utf8");
 	const p = parseBrief(ctx.brief());
 	const version = "errors" in p ? job.briefVersion : p.version;
 	job.workerVersion = version;
+	const block = !("errors" in p) && p.codeMap?.length ? `\n\n${codeMapBlock(job, p.codeMap)}` : "";
 	return `${rules}
 
 # Your job (brief version ${version})
@@ -59,7 +105,7 @@ ${workspaceSection(job)}
 ${extra ? `
 ${extra}
 ` : ""}
-${ctx.brief()}`;
+${ctx.brief()}${block}`;
 }
 
 /** The lead's added folders that are Targets (W1 `folders`), and the repos' own mains. */

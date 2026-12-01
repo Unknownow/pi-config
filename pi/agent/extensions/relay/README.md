@@ -68,7 +68,7 @@ The lead may edit up to 40 uncommitted lines or 3 files (`editBudget`), counted 
 - Required: `Goal`, `Done when` (bullets), `Non-goals`, `Constraints`, `Decisions (locked)`, `Design`, `Scale` (numbers; the lead assumes numbers when none are given).
 - `Targets`: one line per repo, `<repo dir or name>: <branch>`. A repo that is neither the lead's repo nor one of its added folders is refused at `relay_dispatch` (add it with `/folders add <path>`, or target the session's worktree of it).
 - `Authority`: one line each for `merge`, `publish`, `comments`, `delete`, `formats`, `deps`: `yes (<specifics>)`, `no` or `n/a`. A `yes` without specifics is invalid for `merge`, `publish`, `delete` and `formats`.
-- Optional: `Verify` (cheap static checks or tests the user asked for, commands one per line; `<repo key>: <cmd>` runs in that repo, any other line in the first repo; by default none, and the worker runs no other tests; it may write or update tests that help the change and lists them in its report as not run), `Budget` (`wall: 120m; tokens: 8M; size: small|normal|large`), `Files` (globs, see below), `Depends on` (stage 4), `Publish` (exact commands, only with `publish: yes`).
+- Optional: `Code map` (see Code map below), `Verify` (cheap static checks or tests the user asked for, commands one per line; `<repo key>: <cmd>` runs in that repo, any other line in the first repo; by default none, and the worker runs no other tests; it may write or update tests that help the change and lists them in its report as not run), `Budget` (`wall: 120m; tokens: 8M; size: small|normal|large`), `Files` (globs, see below), `Depends on` (stage 4), `Publish` (exact commands, only with `publish: yes`).
 
 ### Files enforcement
 
@@ -78,7 +78,13 @@ A brief with a `## Files` section limits the job to those globs, relative to eac
 - After each worker `bash` call, the changed paths (`git status --porcelain -uall` per job repo) outside the globs are appended to the tool result as a warning.
 - Before the judge runs, a job diff with paths outside the globs fails the round without a judge call; the paths are the round's finding (`judge/round-N.md`, so the next judge sees them) and the round counts as a judge round.
 
-`files` is an approval category only (`APPROVAL_CATEGORIES`), never an Authority line: the brief's Authority keeps its six categories.
+`files` and `tests` are approval categories only (`APPROVAL_CATEGORIES`), never Authority lines: the brief's Authority keeps its six categories.
+
+### Code map
+
+An optional `## Code map` section lists the code the lead already read, one line each: `[<repo dir name>: ]<path>:<start>-<end>[ <note>]`. The path is relative to the repo root, the lines are 1-based and inclusive, and `<path>:<line>` is one line. The `<repo>: ` prefix (read only when the text before ": " has no spaces and no `:<digits>`, so a note may contain ": ") works like in Files (the repo key or its folder name, case-insensitive); a line without it reads from the job's first repo. `parseBrief` reports a line it cannot read; `validateBrief` refuses an absolute or `..` path ("escapes the worktree") and a total over 600 lines (the message names the total). Both refuse at dispatch.
+
+`workerPrompt` appends a `## Code map (preloaded)` block after the brief: per entry a heading `path:start-end note`, then the numbered lines (`NNNN| `) read from that repo's worktree. A missing file gives `(not found)`, a range past the end `(file has N lines)`, a prefix that names no job repo `(repo <x> not in this job)`; none of these is an error. The block is rebuilt on every `workerPrompt` call (dispatch, restart, resume, re-plan, takeover, follow-up), so it shows the current code. `relay_critic` adds to its note the entries of the lead's own repo (matched by the last path segment of the prefix, or of the first Target for an unprefixed entry) whose file is missing or whose range is past the end.
 
 Amendments are appended as `## Amendment N (lead|user|approval): ...`; the version is 1 plus the number of amendments. An approval is an amendment, so the judge sees it. `validateBrief` refuses an incomplete brief at dispatch.
 
@@ -87,8 +93,8 @@ Amendments are appended as `## Amendment N (lead|user|approval): ...`; the versi
 Sensitive categories: `merge` (merge or push to a protected branch), `publish`, `comments` (`gh issue|pr comment|close|review`, issue writes through `gh api`), `delete` (`git branch -D`, `push --delete`, `rm -rf` outside the set), `formats` (CI, schemas, migrations, secrets: `sensitivePaths`), `deps` (installs, manifests and lockfiles). `authority.ts` classifies commands and paths; `allowed` is true when the brief's Authority or an approval covers the item.
 
 - The worker's guard (`worker-guard.ts`, in `worker.ts`) always refuses `git push`, any `gh` write, publishing, branch deletion, and checkout/switch/reset to a ref other than the job's branch or base. It refuses dependency installs and edits of sensitive paths unless Authority or an approval covers them. Every refusal says to use `ask_lead`.
-- `ask_lead {question, approval?: {category, item, why}}` appends to `outbox.jsonl` and polls `inbox.jsonl` once a second. `category` is one of the six or `files` (a path outside `## Files`).
-- The lead answers with `relay_approve {job, askId, approve, reason}` (for a plain question `reason` is the answer). A category in `askUser` is refused ("ask the user first"). An approval adds an amendment, updates `approvals`. The report starts with an Approvals section.
+- `ask_lead {question, approval?: {category, item, why}}` appends to `outbox.jsonl` and polls `inbox.jsonl` once a second. `category` is one of the six, `files` (a path outside `## Files`) or `tests` (item `<N> more runs`: more `run_tests` runs after the cap of the `habits` extension; the lead approves at most 10 per request).
+- The lead answers with `relay_approve {job, askId, approve, reason}` (for a plain question `reason` is the answer). A category in `askUser` is refused ("ask the user first"). An approval adds an amendment (every category, `tests` too: it bumps the brief version) and updates `approvals`; the `habits` extension reads the `tests` items from `job.json`. The report lists `tests` approvals on one line, "Extra test runs approved: N", not as sensitive approvals. The report starts with an Approvals section.
 - Default sensitive paths: `**/package.json`, `**/package-lock.json`, `**/pnpm-lock.yaml`, `**/*.csproj`, `**/Packages/manifest.json`, `.github/workflows/**`, `**/.env*`.
 
 ## Files

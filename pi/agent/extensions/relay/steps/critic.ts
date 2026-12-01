@@ -3,11 +3,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ReviewResult } from "../../agents/api.ts";
-import { checkBrief } from "../brief.ts";
+import { checkBrief, parseBrief } from "../brief.ts";
 import type { RelayConfig } from "../config.ts";
 import { DRAFT_ID, draftDir, newId } from "../job.ts";
 import { BRIEF_CRITERIA } from "../reviews.ts";
 import type { CriticCall } from "../types.ts";
+import { readCodeRange } from "./dispatch.ts";
 
 export interface CriticDeps {
 	cfg: RelayConfig;
@@ -25,6 +26,23 @@ export interface CriticResult {
 	text: string;
 	ran: boolean;
 	counts?: { blocker: number; major: number; minor: number; locked: number; authority: number };
+}
+
+const lastSegment = (s: string) => s.split("\\").join("/").replace(/\/+$/, "").split("/").pop()!.toLowerCase();
+
+/** Code map entries that point at a missing file or past its end, in the lead's repo `cwd`. Entries of other repos (by last path segment, as scoped Files globs) are skipped. */
+export function codeMapProblems(brief: string, cwd: string): string[] {
+	const p = parseBrief(brief);
+	if ("errors" in p || !p.codeMap?.length) return [];
+	const here = path.basename(cwd).toLowerCase();
+	const first = p.targets[0] ? lastSegment(p.targets[0].repo) : undefined;
+	const out: string[] = [];
+	for (const e of p.codeMap) {
+		if ((e.repo === undefined ? first : lastSegment(e.repo)) !== here) continue;
+		const r = readCodeRange(cwd, e.path, e.start, e.end);
+		if ("problem" in r) out.push(`${e.repo ? `${e.repo}: ` : ""}${e.path}:${e.start}-${e.end} ${r.problem}`);
+	}
+	return out;
 }
 
 /** Rounds already saved for a draft. */
@@ -47,7 +65,11 @@ export async function criticRound(d: CriticDeps, brief: string, draft?: string):
 	const done = draftRounds(d.root, id);
 	if (done >= d.cfg.caps.critic) return { draft: id, round: done, ran: false, text: `cap reached (${done} critic rounds on draft ${id}); decide and log: dispatch with overrides for any locked decision you keep against a finding` };
 	const parsed = checkBrief(brief);
-	const incomplete = "errors" in parsed ? `\nThe brief is incomplete (relay_dispatch will refuse it): ${parsed.errors.join("; ")}` : "";
+	const problems = codeMapProblems(brief, d.cwd);
+	const incomplete = [
+		"errors" in parsed ? `\nThe brief is incomplete (relay_dispatch will refuse it): ${parsed.errors.join("; ")}` : "",
+		problems.length ? `\nThe Code map has entries that do not exist in the lead's checkout: ${problems.join("; ")}` : "",
+	].join("");
 	const round = done + 1;
 	const call: CriticCall = { document: brief, criteria: `${BRIEF_CRITERIA}\nThis is draft ${id}, round ${round} of ${d.cfg.caps.critic}.${incomplete}`, cwd: d.cwd };
 	let res = await d.critic(call);

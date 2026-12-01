@@ -13,8 +13,8 @@ export type Size = "small" | "normal" | "large";
 export type MergeMode = "after-pass" | "pr-only";
 export const CATEGORIES = ["merge", "publish", "comments", "delete", "formats", "deps"] as const;
 export type Category = (typeof CATEGORIES)[number];
-/** What a worker may ask approval for: the Authority categories plus `files` (a path outside the brief's `## Files`). Not an Authority line. */
-export const APPROVAL_CATEGORIES = [...CATEGORIES, "files"] as const;
+/** What a worker may ask approval for: the Authority categories plus `files` (a path outside the brief's `## Files`) and `tests` (`<N> more runs` of run_tests). Neither is an Authority line. */
+export const APPROVAL_CATEGORIES = [...CATEGORIES, "files", "tests"] as const;
 export type ApprovalCategory = (typeof APPROVAL_CATEGORIES)[number];
 
 /** The worker's knowledge tools (the reviewers' knowledge is agents.json `knowledge`). */
