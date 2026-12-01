@@ -77,3 +77,18 @@ test("a critic error is retried once, then reported (its cost still saved); an i
 	assert.match(criteria, /The brief is incomplete/);
 	cleanup(root);
 });
+
+test("the critic's note names Code map entries whose file is missing or range is past the end in the lead's repo", async () => {
+	const root = tmpDir();
+	fs.writeFileSync(path.join(root, "ok.ts"), "1\n2\n3\n");
+	const key = `D:/works/${path.basename(root)}`;
+	let criteria = "";
+	const deps = { cfg: DEFAULTS, root, cwd: root, critic: async (req: CriticCall) => ((criteria = req.criteria), reviewOf("VERDICT: PASS")) };
+	const map = "ok.ts:1-3\ngone.ts:1-2\nok.ts:2-9\nother-repo: gone.ts:1-1\n";
+	await criticRound(deps, `${brief({ repo: key })}\n## Code map\n${map}`);
+	assert.match(criteria, /do not exist in the lead's checkout: gone\.ts:1-2 \(not found\); ok\.ts:2-9 \(file has 3 lines\)$/m);
+	assert.ok(!/other-repo/.test(criteria), "another repo's entries are skipped");
+	await criticRound(deps, `${brief({ repo: "elsewhere" })}\n## Code map\n${map}`);
+	assert.ok(!/Code map has entries/.test(criteria), "unprefixed entries belong to the first Target only");
+	cleanup(root);
+});

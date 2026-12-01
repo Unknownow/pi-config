@@ -31,8 +31,11 @@ export function buildReport(job: Job, brief: string, dir: string): string {
 	const out: string[] = [`# Report: ${job.title}`, `Job ${job.id} - ${howEnded(job)}${job.endReason ? ` - ${job.endReason}` : ""}`, ""];
 
 	out.push("## Approvals");
-	if (job.approvals.length === 0) out.push("None: no sensitive action was approved.");
-	for (const a of job.approvals.filter((x) => !x.followup)) out.push(`- [${a.category}] ${a.item} - by ${a.by} (${a.reason}) at ${a.at}`);
+	const sensitive = job.approvals.filter((x) => x.category !== "tests");
+	if (sensitive.length === 0) out.push("None: no sensitive action was approved.");
+	for (const a of sensitive.filter((x) => !x.followup)) out.push(`- [${a.category}] ${a.item} - by ${a.by} (${a.reason}) at ${a.at}`);
+	const extraRuns = job.approvals.filter((x) => x.category === "tests" && !x.followup).reduce((n, a) => n + Number(/^(\d+) more runs?$/i.exec(a.item.trim())?.[1] ?? 0), 0);
+	if (job.approvals.some((x) => x.category === "tests")) out.push(`Extra test runs approved: ${extraRuns}`);
 	out.push("");
 
 	out.push("## Overrides");

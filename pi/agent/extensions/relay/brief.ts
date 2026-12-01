@@ -1,11 +1,12 @@
 /** The brief: a markdown document with `##` sections. Parse, validate, version and amend. */
 
+import * as path from "node:path";
 import { CATEGORIES, type Category, type Size } from "./config.ts";
 import { splitScope } from "./glob.ts";
 
 export const REQUIRED_SECTIONS = ["Goal", "Done when", "Non-goals", "Constraints", "Decisions (locked)", "Design", "Scale"] as const;
 /** Every section name the parser maps case-insensitively (the required ones plus the optional ones). */
-const KNOWN_SECTIONS = [...REQUIRED_SECTIONS, "Verify", "Targets", "Authority", "Files", "Budget", "Publish", "Depends on"] as const;
+const KNOWN_SECTIONS = [...REQUIRED_SECTIONS, "Verify", "Targets", "Authority", "Files", "Budget", "Publish", "Depends on", "Code map"] as const;
 /** A `yes` here needs specifics. */
 export const NEEDS_SPECIFICS: Category[] = ["merge", "publish", "delete", "formats"];
 
@@ -17,6 +18,16 @@ export interface Target {
 	repo: string;
 	branch: string;
 }
+/** One `## Code map` line: lines `start`-`end` (1-based, inclusive) of `path` in a repo (the first when `repo` is unset). */
+export interface CodeMapEntry {
+	repo?: string;
+	path: string;
+	start: number;
+	end: number;
+	note?: string;
+}
+/** The most lines a Code map may name in total. */
+export const CODE_MAP_MAX_LINES = 600;
 export interface Amendment {
 	n: number;
 	by: "lead" | "user" | "approval";
@@ -28,6 +39,7 @@ export interface Brief {
 	targets: Target[];
 	budget?: { wallMin?: number; tokens?: number; size?: Size };
 	files?: string[];
+	codeMap?: CodeMapEntry[];
 	dependsOn?: string;
 	publish?: string[];
 	amendments: Amendment[];
@@ -67,6 +79,29 @@ function parseFiles(body: string): string[] {
 		const { repo, glob } = splitScope(unq(bullet(line)));
 		return glob.split(",").map(unq).filter(Boolean).map((g) => (repo === undefined ? g : `${unq(repo)}: ${g}`));
 	});
+}
+
+/**
+ * The Code map entries: one line each, `[<repo>: ]<path>:<start>-<end>[ <note>]` (`<path>:<line>` is one line). The `<repo>: ` prefix is read only
+ * when the text before ": " has no spaces and no `:<digits>`, so a note may contain ": ".
+ */
+export function parseCodeMap(body: string): { entries: CodeMapEntry[]; errors: string[] } {
+	const entries: CodeMapEntry[] = [];
+	const errors: string[] = [];
+	for (const l of lines(body)) {
+		const sc = /^(\S+?):\s+(.+)$/.exec(l);
+		const scoped = sc && !/:\d/.test(sc[1]);
+		const rest = scoped ? sc[2] : l;
+		const m = /^`?([^`]+?)`?:(\d+)(?:-(\d+))?(?:\s+(.*))?$/.exec(rest.trim());
+		const start = m ? Number(m[2]) : 0;
+		const end = m ? Number(m[3] ?? m[2]) : 0;
+		if (!m || start < 1 || end < start) {
+			errors.push(`Code map: cannot read "${l}" (expected "[<repo dir>: ]<path>:<start>-<end>[ <note>]", 1-based lines, start <= end)`);
+			continue;
+		}
+		entries.push({ ...(scoped ? { repo: sc[1].replace(/^`|`$/g, "") } : {}), path: m[1].trim(), start, end, ...(m[4]?.trim() ? { note: m[4].trim() } : {}) });
+	}
+	return { entries, errors };
 }
 
 /** The brief, or the format errors found (a bad Authority value, a Targets line without a branch, a bad Budget). Missing sections are `validateBrief`'s job. */
@@ -122,6 +157,11 @@ export function parseBrief(text: string): Brief | { errors: string[] } {
 		b.budget = budget;
 	}
 	if (b.sections.Files) b.files = parseFiles(b.sections.Files);
+	if (b.sections["Code map"]) {
+		const cm = parseCodeMap(b.sections["Code map"]);
+		errors.push(...cm.errors);
+		b.codeMap = cm.entries;
+	}
 	if (b.sections["Depends on"]) b.dependsOn = lines(b.sections["Depends on"])[0];
 	if (b.sections.Publish) b.publish = lines(b.sections.Publish).map((s) => s.replace(/^`|`$/g, ""));
 	return errors.length ? { errors } : b;
@@ -150,6 +190,14 @@ export function validateBrief(b: Brief): string[] {
 	}
 	if (b.targets.length === 0) e.push("Targets: at least one line `<repo dir or key>: <branch>`");
 	if (b.publish?.length && b.authority.publish?.value !== "yes") e.push("Publish commands are allowed only with `publish: yes (...)`");
+	if (b.codeMap?.length) {
+		for (const c of b.codeMap) {
+			const p = c.path.split("\\").join("/");
+			if (path.isAbsolute(p) || /^([A-Za-z]:|\/)/.test(p) || p.split("/").includes("..")) e.push(`Code map: "${c.path}" escapes the worktree (use a path relative to the repo root)`);
+		}
+		const total = b.codeMap.reduce((n, c) => n + c.end - c.start + 1, 0);
+		if (total > CODE_MAP_MAX_LINES) e.push(`Code map: ${total} lines in total, over the ${CODE_MAP_MAX_LINES} line cap (keep only the code the worker must change or understand)`);
+	}
 	return e;
 }
 

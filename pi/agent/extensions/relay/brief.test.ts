@@ -132,3 +132,42 @@ test("a re-plan keeps the old amendments and only raises the version", () => {
 	assert.match(p.amendments[1].text, /package\.json approved/);
 	assert.equal(validateBrief(p).length, 0);
 });
+
+const withMap = (map: string) => `${GOOD}\n## Code map\n${map}\n`;
+
+test("Code map: ranges, a single line, notes, a repo prefix and backticks parse", () => {
+	const p = parseBrief(withMap("- src/a.ts:10-20 the parser\n`src/b.ts`:5\npi-config: docs/c.md:1-3 note: with a colon\n\nsrc/d.ts:7-7"));
+	assert.ok("sections" in p, JSON.stringify(p));
+	if (!("sections" in p)) return;
+	assert.deepEqual(p.codeMap, [
+		{ path: "src/a.ts", start: 10, end: 20, note: "the parser" },
+		{ path: "src/b.ts", start: 5, end: 5 },
+		{ repo: "pi-config", path: "docs/c.md", start: 1, end: 3, note: "note: with a colon" },
+		{ path: "src/d.ts", start: 7, end: 7 },
+	]);
+	assert.ok("brief" in checkBrief(withMap("src/a.ts:1-600")));
+	assert.equal((parseBrief(GOOD) as { codeMap?: unknown }).codeMap, undefined, "no section, no entries");
+});
+
+test("Code map: a note with ': ' after the range is not a repo prefix", () => {
+	const p = parseBrief(withMap("src/a.ts:10-20 why: it matters"));
+	assert.ok("sections" in p);
+	if ("sections" in p) assert.deepEqual(p.codeMap, [{ path: "src/a.ts", start: 10, end: 20, note: "why: it matters" }]);
+});
+
+test("Code map: a line that does not parse is an error", () => {
+	for (const bad of ["src/a.ts", "src/a.ts:abc", "src/a.ts:20-10", "src/a.ts:0-3", "just words"]) {
+		const p = parseBrief(withMap(bad));
+		assert.ok("errors" in p && p.errors.some((e) => e.startsWith("Code map: cannot read")), bad);
+	}
+});
+
+test("Code map: over 600 lines in total, an absolute path and a .. path are validation errors", () => {
+	let r = checkBrief(withMap("a.ts:1-400\nb.ts:1-201"));
+	assert.ok("errors" in r && r.errors.some((e) => /601 lines in total/.test(e)), JSON.stringify(r));
+	assert.ok("brief" in checkBrief(withMap("a.ts:1-400\nb.ts:1-200")));
+	for (const p of ["../x.ts", "a/../../x.ts", "/etc/x.ts", "D:/x.ts", "C:\\x.ts"]) {
+		r = checkBrief(withMap(`${p}:1-2`));
+		assert.ok("errors" in r && r.errors.some((e) => /escapes the worktree/.test(e)), p);
+	}
+});

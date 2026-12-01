@@ -35,3 +35,39 @@ test("workerPrompt includes the Workspace section for the start, a restart and a
 	for (const extra of [undefined, "Restart: x", "Follow-up 1 on a finished job: y"]) assert.ok(workerPrompt(ctx, job, extra).includes("## Workspace"));
 	cleanup(root);
 });
+
+test("workerPrompt appends the Code map block from the worktree: a range, a missing file, a range past the end, a repo prefix", () => {
+	const a = tmpDir();
+	const b = tmpDir();
+	fs.mkdirSync(path.join(a, "src"));
+	fs.writeFileSync(path.join(a, "src", "x.ts"), "one\ntwo\nthree\nfour\n");
+	fs.writeFileSync(path.join(b, "y.ts"), "alpha\r\nbeta\r\n");
+	const job: any = { cwd: a, briefVersion: 1, repos: [repo("D:/w/appA", a), repo("libB", b)] };
+	const text = [
+		"## Goal\nx",
+		"## Code map",
+		"- src/x.ts:2-3 the middle",
+		"src/x.ts:4",
+		"src/gone.ts:1-2",
+		"src/x.ts:3-9",
+		"LIBB: y.ts:1-2 b side",
+		"nope: y.ts:1-1",
+	].join("\n");
+	const ctx = { relayDir: path.dirname(fileURLToPath(import.meta.url)), brief: () => text };
+	const out = workerPrompt(ctx, job);
+	assert.ok(out.indexOf("## Code map (preloaded)") > out.indexOf("## Goal"), "after the brief");
+	assert.ok(out.includes("### src/x.ts:2-3 the middle (D:/w/appA)\n   2| two\n   3| three"));
+	assert.ok(out.includes("### src/x.ts:4-4 (D:/w/appA)\n   4| four"));
+	assert.ok(out.includes("### src/gone.ts:1-2 (D:/w/appA)\n(not found)"));
+	assert.ok(out.includes("### src/x.ts:3-9 (D:/w/appA)\n(file has 4 lines)"));
+	assert.ok(out.includes("### y.ts:1-2 b side (libB)\n   1| alpha\n   2| beta"));
+	assert.ok(out.includes("### y.ts:1-1\n(repo nope not in this job)"));
+	// rebuilt from the worktree every time
+	fs.writeFileSync(path.join(a, "src", "x.ts"), "one\nTWO\nthree\nfour\n");
+	assert.ok(workerPrompt(ctx, job, "Restart").includes("   2| TWO"));
+	// no Code map, no block; a path outside the worktree is not read
+	assert.ok(!workerPrompt({ ...ctx, brief: () => "## Goal\nx" }, job).includes("Code map (preloaded)"));
+	assert.ok(workerPrompt({ ...ctx, brief: () => "## Code map\n../x.ts:1-1" }, job).includes("### ../x.ts:1-1 (D:/w/appA)\n(not found)"));
+	cleanup(a);
+	cleanup(b);
+});

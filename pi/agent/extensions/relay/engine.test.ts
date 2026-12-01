@@ -163,6 +163,30 @@ test("askUser: publish is refused by relay_approve (ask the user first), other c
 	}
 });
 
+test("a tests approval is recorded like the others: category and item unchanged, an amendment, a report line", async () => {
+	const w = world();
+	try {
+		w.write({ worker: [{ ask: { approval: { category: "tests", item: "5 more runs", why: "the cap" } }, write: [{ file: "greeting.txt", content: "hello\n" }], done: "ok" }], judge: [PASS] });
+		const r = await w.engine.dispatch({ brief: brief({ repo: w.repo }) });
+		assert.ok("id" in r);
+		if (!("id" in r)) return;
+		const jr = w.engine.get(r.id)!;
+		await waitFor(() => w.wakes.some((x) => /asks approval.*\[tests\] 5 more runs/.test(x)), 30_000, "the tests request");
+		const id = /\((\w+)\) for \[tests\]/.exec(w.wakes.find((x) => /\[tests\]/.test(x))!)![1];
+		assert.deepEqual(w.engine.approve(r.id, id, true, "the failures look real"), { ok: true, text: "approved" });
+		assert.equal(jr.job.approvals.at(-1)?.category, "tests");
+		assert.equal(jr.job.approvals.at(-1)?.item, "5 more runs");
+		assert.equal(readJob(jr.dir)?.approvals.at(-1)?.item, "5 more runs");
+		assert.match(fs.readFileSync(path.join(jr.dir, "brief.md"), "utf8"), /## Amendment 1 \(approval\): \[tests\] 5 more runs approved/);
+		await finish(w, r.id);
+		const report = fs.readFileSync(path.join(jr.dir, "report.md"), "utf8");
+		assert.match(report, /Extra test runs approved: 5/);
+		assert.match(report, /None: no sensitive action was approved\./);
+	} finally {
+		w.end();
+	}
+});
+
 test("the judge cap stops the job and wakes the lead; [plan] and crash each start a turn", async () => {
 	const w = world({ caps: { judge: 3, escalate: 0, replans: 0 } });
 	try {

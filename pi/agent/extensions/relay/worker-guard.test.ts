@@ -160,8 +160,12 @@ test("## Files: a file under no job worktree uses the repo of a single-repo job;
 });
 
 test("the files approval category: asked through ask_lead and approved like the others; never an Authority line", () => {
-	assert.deepEqual([...APPROVAL_CATEGORIES], [...CATEGORIES, "files"]);
+	assert.deepEqual([...APPROVAL_CATEGORIES], [...CATEGORIES, "files", "tests"]);
 	assert.ok(!(CATEGORIES as readonly string[]).includes("files"));
+	assert.ok(!(CATEGORIES as readonly string[]).includes("tests"));
+	assert.ok("errors" in checkBrief(brief({ repo: "R", authority: { tests: "yes" } })), "tests is not an Authority category");
+	assert.equal(allowed("tests", "5 more runs", { authority: {}, approvals: [{ at: "", item: "5 more runs", category: "tests", by: "lead", reason: "" }] }), true);
+	assert.equal(allowed("tests", "5 more runs", { authority: {}, approvals: [] }), false);
 	// a brief without a files: Authority line still validates
 	assert.ok(!("errors" in checkBrief(brief({ repo: "R" }))));
 	assert.ok("errors" in checkBrief(brief({ repo: "R", authority: { files: "yes" } })), "files is not an Authority category");
