@@ -195,8 +195,8 @@ export default function agents(pi: ExtensionAPI) {
 		name: "test_run",
 		label: "Test run",
 		description:
-			"Send cheap runner agents to run test tasks, in parallel. Each task is a card: exact commands to run (run), what to capture (observe), and when it passes (pass). Tasks that share a resource (e.g. unity:<project>, device:<serial>) run one after another; others run together. Each result lists the commands the runner actually ran; a result marked unverified is only a claim, so rerun it. Full logs and per-task records are written to the artifacts folder.",
-		promptSnippet: "test_run: run test task cards on cheap runner agents (parallel by resource), results with the commands actually run",
+			"Send cheap runner agents to run test task cards for Unity, device or long runs, in parallel (ordinary repo tests go through run_tests). Each task is a card: exact commands to run (run), what to capture (observe), and when it passes (pass). Tasks that share a resource (e.g. unity:<project>, device:<serial>) run one after another; others run together. Each result lists the commands the runner actually ran; a result marked unverified is only a claim, so rerun it. Full logs and per-task records are written to the artifacts folder.",
+		promptSnippet: "test_run: run Unity, device or long test task cards on cheap runner agents (parallel by resource), results with the commands actually run; repo tests use run_tests",
 		parameters: Type.Object({
 			tasks: Type.Array(
 				Type.Object({

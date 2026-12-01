@@ -19,5 +19,9 @@ Everything a tool returns stays in context and is re-sent on every later call.
 ## Pace
 
 - Keep working until you need the user's input, a tool result or an explorer's answer.
-- Put independent tool calls in the same reply so they run in parallel.
+- Put independent tool calls in the same reply so they run in parallel (the habits extension nudges when you don't).
 - Run long commands in the foreground with a timeout. To wait for a job, poll every few seconds in the same call; never sleep for minutes.
+
+## Tests
+
+- Run tests through `run_tests` (habits extension); a test it reports as flaky is reported, not investigated, unless the task asks.

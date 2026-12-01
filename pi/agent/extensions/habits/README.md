@@ -81,4 +81,4 @@ On `turn_end`, a turn counts as a "single read" when the assistant made exactly 
 
 ## Not covered
 
-`test_run` runners, the `unity` CLI and Unity/device tests are neither matched nor blocked. Judge, critic, explore and `test_run` subagents start with `--no-extensions` and do not load habits. Relay's own Verify reruns after a delivery rebase do not take the `tests` lock yet.
+`test_run` runners, the `unity` CLI and Unity/device tests are neither matched nor blocked. Judge, critic, explore and `test_run` subagents start with `--no-extensions` and do not load habits. Relay's own Verify reruns after a delivery rebase take the `tests` lock too (`relay/steps/deliver.ts`).
