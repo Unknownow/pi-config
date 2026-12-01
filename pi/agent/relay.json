@@ -43,7 +43,8 @@
   "toolTimeouts": [],
   "worker": {
     "extensions": [
-      "~/.pi/agent/npm/node_modules/pi-claude-bridge/src/index.ts"
+      "~/.pi/agent/npm/node_modules/pi-claude-bridge/src/index.ts",
+      "~/.pi/agent/extensions/habits/index.ts"
     ]
   },
   "repos": {},
