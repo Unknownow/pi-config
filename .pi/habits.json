@@ -1,0 +1,16 @@
+{
+  "suites": [
+    { "name": "bin", "cwd": ".", "command": "node --test {files}", "globs": ["bin/sync.test.js", "bin/vscode-bridge.test.js"] },
+    { "name": "extension", "cwd": ".", "command": "node --experimental-strip-types --test {files}", "globs": ["extension/*.test.ts"] },
+    { "name": "agents", "cwd": "pi/agent/extensions/agents", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "habits", "cwd": "pi/agent/extensions/habits", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "markdown-view", "cwd": "pi/agent/extensions/markdown-view", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "quiet-tools", "cwd": "pi/agent/extensions/quiet-tools", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "relay", "cwd": "pi/agent/extensions/relay", "command": "node --experimental-strip-types --import ../agents/test-hooks.ts --test {files}", "globs": ["*.test.ts"] },
+    { "name": "sandbox", "cwd": "pi/agent/extensions/sandbox", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "shared", "cwd": "pi/agent/extensions/shared", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts", "git/*.test.ts"] },
+    { "name": "workflow", "cwd": "pi/agent/extensions/workflow", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "workspace", "cwd": "pi/agent/extensions/workspace", "command": "node --experimental-strip-types --test {files}", "globs": ["*.test.ts"] },
+    { "name": "workspace/vscode", "cwd": "pi/agent/extensions/workspace", "command": "node --test {files}", "globs": ["vscode/request.test.js"] }
+  ]
+}

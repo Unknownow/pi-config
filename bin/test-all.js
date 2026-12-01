@@ -24,6 +24,7 @@ const SUITES = [
   { name: 'bin', cwd: REPO, flags: [], globs: ['bin/sync.test.js', 'bin/vscode-bridge.test.js'] },
   { name: 'extension', cwd: REPO, flags: [STRIP], globs: ['extension/*.test.ts'] },
   { name: 'agents', cwd: path.join(EXT, 'agents'), flags: [STRIP], globs: ['*.test.ts'] },
+  { name: 'habits', cwd: path.join(EXT, 'habits'), flags: [STRIP], globs: ['*.test.ts'] },
   { name: 'markdown-view', cwd: path.join(EXT, 'markdown-view'), flags: [STRIP], globs: ['*.test.ts'] },
   { name: 'quiet-tools', cwd: path.join(EXT, 'quiet-tools'), flags: [STRIP], globs: ['*.test.ts'] },
   { name: 'relay', cwd: path.join(EXT, 'relay'), flags: [STRIP, '--import', '../agents/test-hooks.ts'], globs: ['*.test.ts'] },
