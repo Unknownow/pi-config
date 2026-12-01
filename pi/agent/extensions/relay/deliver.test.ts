@@ -12,6 +12,7 @@ import { run } from "./sh.ts";
 import { jobDiffParts } from "./steps/loop.ts";
 import { deliverStep, mergeAllowed, pushJobBranch, verifyCommands } from "./steps/deliver.ts";
 import { removeDeliveredSet } from "./delivery.ts";
+import { reportStep } from "./steps/report.ts";
 import type { StepCtx } from "./types.ts";
 import { git, makeRepo, tmpDir, cleanup } from "./test/helpers.ts";
 import { brief } from "./test/env.ts";
@@ -606,6 +607,38 @@ test("local delivery: conflicting uncommitted changes in the lead's folder make 
 		assert.equal(s.job.waiting, undefined);
 	} finally {
 		s.clean();
+	}
+});
+
+test("local delivery: a single worker commit that already has the job title gets the job id in its body", async () => {
+	const s = scenario(1);
+	try {
+		local(s);
+		const main = s.repos[0].main;
+		git(s.repos[0].wt, "commit", "-q", "--amend", "-m", "t");
+		s.job.repos[0].judgedTree = git(s.repos[0].wt, "rev-parse", "HEAD^{tree}");
+		assert.equal(await deliverStep.run(s.job, s.ctx), "report", s.wakes.join(" | "));
+		assert.equal(git(main, "log", "-1", "--format=%s|%b", "main"), "t|relay job r1");
+		assert.equal(git(main, "rev-parse", "main"), s.job.repos[0].deliveredSha);
+	} finally {
+		s.clean();
+	}
+});
+
+test("report: a waiting job that is stopped or fails waits no more", async () => {
+	for (const state of ["stopped", "failed"] as const) {
+		const s = scenario(1);
+		try {
+			const saved: (Job["waiting"] | "none")[] = [];
+			s.ctx.save = (j) => void saved.push(j.waiting ?? "none");
+			s.job.state = state;
+			s.job.waiting = { note: "your folder has conflicting uncommitted changes: a.txt" };
+			await reportStep.run(s.job, s.ctx);
+			assert.equal(s.job.waiting, undefined, state);
+			assert.deepEqual(saved, ["none"], `${state}: saved without waiting`);
+		} finally {
+			s.clean();
+		}
 	}
 });
 

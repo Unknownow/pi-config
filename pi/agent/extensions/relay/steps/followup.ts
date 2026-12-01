@@ -92,6 +92,8 @@ export const followupStep: Step = {
 					ctx.notify(`relay job ${job.id}: ${msg}`);
 				}
 			}
+			// the follow-up is delivered on its own; the old commit (used by the removal above) no longer counts as its delivery
+			if (allMerged) for (const r of job.repos) delete r.deliveredSha;
 		}
 
 		// the judge reviews only what this follow-up adds

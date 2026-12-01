@@ -90,6 +90,8 @@ export const reportStep: Step = {
 		const text = buildReport(job, ctx.brief(), ctx.dir);
 		const file = path.join(ctx.dir, "report.md");
 		fs.writeFileSync(file, text);
+		// a job that was waiting for the lead's folder and then stopped or failed waits no more
+		delete job.waiting;
 		ctx.save(job);
 		const how = howEnded(job);
 		const merged = job.repos.filter((r) => r.merged).length;

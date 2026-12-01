@@ -18,6 +18,7 @@ import { RELAY_ROLES, relayCompletions, relayDescription } from "./commands.ts";
 import { Engine } from "./engine.ts";
 import { finish as finishRepo } from "./finish.ts";
 import { resolveRepo } from "./steps/dispatch.ts";
+import { parseBrief } from "./brief.ts";
 import { Activation, SET_REASON } from "./events.ts";
 import { newestFolders } from "../shared/session-folders.ts";
 import { jobRoot, listJobs } from "./job.ts";
@@ -333,8 +334,20 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 		if (p.size !== undefined && !["small", "normal", "large"].includes(p.size)) return { error: 'size must be "small", "normal" or "large"' };
 		const r = await eng.dispatch({ brief: p.brief, size: p.size as Size | undefined, draft: p.draft, overrides: p.overrides, leadEdited: [...leadEdited], allowDirty: p.allowDirty === true });
 		if ("error" in r) return { error: r.error };
-		// the lead's edits moved into the job (a queued job takes them when it starts)
-		if (!r.queued) leadEdited.clear();
+		// the lead's edits in the Target repos moved into the job (a queued job takes them when it starts); edits elsewhere stay the lead's
+		if (!r.queued) {
+			const parsed = parseBrief(p.brief);
+			const tops: string[] = [];
+			if (!("errors" in parsed))
+				for (const t of parsed.targets) {
+					const main = await resolveRepo({ run, leadCwd: ctx.cwd, folders: () => foldersOf(ctx) }, t.repo);
+					if (main) tops.push(`${main.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()}/`);
+				}
+			for (const f of [...leadEdited]) {
+				const k = f.replace(/\\/g, "/").toLowerCase();
+				if (tops.some((t) => k.startsWith(t))) leadEdited.delete(f);
+			}
+		}
 		return { id: r.id, queued: r.queued };
 	}
 	async function doStop(ctx: any, id: string): Promise<{ ok: true } | { error: string }> {
@@ -498,7 +511,7 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 	pi.registerTool({
 		name: "relay_add_repo",
 		label: "Relay add repo",
-		description: "Add another repo to a running job (the worker asked for it, or the change needs it): a worktree of `folder` joins the job's set on origin/<target>, the worker is told, and the judge diff and delivery include it. Pass askId to answer the worker's ask.",
+		description: "Add another repo to a running job (the worker asked for it, or the change needs it): a worktree of `folder` joins the job's set on origin/<target> (local delivery: the head of the branch checked out in the folder), the worker is told, and the judge diff and delivery include it. Pass askId to answer the worker's ask.",
 		promptSnippet: "relay_add_repo: add a repo to a running job",
 		parameters: T.Object({ job: T.String(), folder: T.String({ description: "The repo folder, or the name of the lead's repo or an added folder" }), target: T.String({ description: "The target branch, e.g. main" }), askId: T.Optional(T.String({ description: "The worker's open ask this answers" })) }),
 		async execute(_id: string, p: any, _s: any, _u: any, ctx: any) {

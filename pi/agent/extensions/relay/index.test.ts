@@ -223,6 +223,47 @@ test("a two-repo job's folder is created under the cwd repo's git folder, and W1
 	}
 });
 
+test("after a dispatch, the lead's edits in other repos stay the lead's (a later dispatch there is not refused as foreign)", async () => {
+	const a = makeRepo({ "a.txt": "a\n" }, true);
+	const b = makeRepo({ "b.txt": "b\n" }, true);
+	const base = tmpDir("relay-edits-");
+	const prev = { bin: process.env.RELAY_PI_BIN, script: process.env.FAKE_PI_SCRIPT };
+	const bus = makeBus();
+	const fwd = (p: string) => p.split("\\").join("/");
+	const ctx = fakeCtx(a.dir, [fwd(b.dir)]);
+	let r: ReturnType<typeof relayOn> | undefined;
+	try {
+		const script = path.join(base, "script.json");
+		fs.writeFileSync(script, JSON.stringify({ worker: [{ hang: true }, { hang: true }] }));
+		process.env.RELAY_PI_BIN = FAKE_PI;
+		process.env.FAKE_PI_SCRIPT = script;
+		const calls = { create: [] as any[], remove: [] as any[] };
+		const ext = makeWt(path.join(base, "sets"), a.dir, calls);
+		bus.on("worktree:create", (d) => d.claim(ext.create({ name: d.name, bases: d.bases, folders: d.folders })));
+		bus.on("worktree:remove", (d) => d.claim(ext.remove({ name: d.name })));
+		r = relayOn(bus, a.dir);
+		await input(r, "hello", ctx);
+		for (const f of [path.join(a.dir, "x.txt"), path.join(b.dir, "y.txt")]) {
+			assert.equal(await edit(r, f, ctx), undefined, f);
+			fs.writeFileSync(f, "lead\n");
+		}
+		const first = await r.tools.get("relay_dispatch").execute("id", { brief: brief({ repo: a.dir }) }, undefined, undefined, ctx);
+		assert.match(first.content[0].text, /^job r[0-9a-z]{6} started/, first.content[0].text);
+		const second = await r.tools.get("relay_dispatch").execute("id", { brief: brief({ repo: b.dir }) }, undefined, undefined, ctx);
+		assert.doesNotMatch(second.content[0].text, /did not make/, "y.txt is still the lead's edit");
+		assert.match(second.content[0].text, /^job r[0-9a-z]{6} (started|queued)/, second.content[0].text);
+		for (const id of second.content[0].text.match(/r[0-9a-z]{6}/g) ?? []) await r.tools.get("relay_stop").execute("id", { job: id }, undefined, undefined, ctx);
+		for (const id of first.content[0].text.match(/r[0-9a-z]{6}/g) ?? []) await r.tools.get("relay_stop").execute("id", { job: id }, undefined, undefined, ctx);
+	} finally {
+		if (r) await r.hooks.get("session_shutdown")!({}, ctx);
+		if (prev.bin === undefined) delete process.env.RELAY_PI_BIN;
+		else process.env.RELAY_PI_BIN = prev.bin;
+		if (prev.script === undefined) delete process.env.FAKE_PI_SCRIPT;
+		else process.env.FAKE_PI_SCRIPT = prev.script;
+		cleanup(a.dir, a.bare, b.dir, b.bare, base);
+	}
+});
+
 test("in lead mode the scan for unfinished jobs runs once, when lead mode turns on", async () => {
 	const { dir } = makeRepo();
 	try {

@@ -572,6 +572,29 @@ test("remote delivery is chosen by Authority merge: yes (main) and by the repo's
 	}
 });
 
+test("a follow-up on a locally delivered job does not show as delivered before its own delivery", async () => {
+	const w = world({ delivery: { mode: "local" } });
+	try {
+		w.write({ worker: [{ write: [{ file: "greeting.txt", content: "hello\n" }], done: "ok" }, { hang: true }], judge: [PASS] });
+		const r = await w.engine.dispatch({ brief: brief({ repo: w.repo }) });
+		assert.ok("id" in r, JSON.stringify(r));
+		if (!("id" in r)) return;
+		await finish(w, r.id);
+		const old = w.engine.get(r.id)!.job.repos[0].deliveredSha;
+		assert.ok(old);
+		const f = await w.engine.followup(r.id, "add more.txt");
+		assert.ok("ok" in f, JSON.stringify(f));
+		await waitFor(() => w.engine.get(r.id)!.job.set === `${r.id}-f1` && w.engine.get(r.id)!.job.state === "working", 60_000, "the follow-up's set");
+		const jr = w.engine.get(r.id)!;
+		assert.equal(jr.job.repos[0].deliveredSha, undefined);
+		assert.equal(jr.job.repos[0].merged, undefined);
+		assert.equal(git(w.repo, "rev-parse", "main"), old, "the old delivery stays on the lead's branch");
+		assert.deepEqual(await w.engine.stop(r.id), { ok: true });
+	} finally {
+		w.end();
+	}
+});
+
 test("a follow-up on a locally delivered job starts at the current head of the lead's branch and is delivered locally again", async () => {
 	const w = world({ delivery: { mode: "local" } });
 	try {

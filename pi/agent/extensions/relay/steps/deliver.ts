@@ -289,9 +289,10 @@ async function squash(job: Job, repo: RepoState, ctx: StepCtx): Promise<{ sha: s
 	const git = (args: string[], env?: Record<string, string>) => ctx.run("git", args, repo.worktree, env ? { env } : undefined);
 	const count = Number(firstLine((await git(["rev-list", "--count", `${repo.base}..HEAD`])).stdout) || "0");
 	const subject = firstLine((await git(["log", "-1", "--format=%s"])).stdout);
+	const body = (await git(["log", "-1", "--format=%b"])).stdout;
 	const parent = firstLine((await git(["rev-parse", "HEAD^"])).stdout);
 	// already squashed (a retry): keep the commit, so its sha stays the one a dependent may have started from
-	if (count > 0 && !(count === 1 && parent === repo.base && subject === job.title)) {
+	if (count > 0 && !(count === 1 && parent === repo.base && subject === job.title && body.split(/\r?\n/).some((l) => l.trim() === `relay job ${job.id}`))) {
 		const reset = await git(["reset", "--soft", repo.base]);
 		if (reset.code !== 0) return { error: `git reset --soft failed in the job worktree of ${repo.key}: ${firstLine(reset.stderr)}` };
 		const c = await git(["commit", "-q", "--no-verify", "--allow-empty", "-m", job.title, "-m", `relay job ${job.id}`], await identityEnv(ctx.run, repo.worktree));
