@@ -73,7 +73,7 @@ A leading `cd <dir>` moves the folder the config is looked up from. The reason s
 10 `run_tests` calls. The count goes up when a run starts; "no affected tests" and "no suites" calls do not count. The next call is blocked at the `tool_call` event.
 
 - **Normal session**: counted in memory; the count resets at every new user prompt (`before_agent_start`), so the cap limits a loop within one request and never blocks tests the user asks for. The block says: stop running tests and report to the user what is unverified.
-- **Relay worker** (`RELAY_ROLE=worker` and `RELAY_JOB_DIR` set): the count is per job, in `$RELAY_JOB_DIR/habits-tests.json`, so a worker restart does not reset it. Every approval in `$RELAY_JOB_DIR/job.json` `approvals` with `category: "tests"` and item `<N> more runs` (matches `/^(\d+) more runs?$/i`, N > 0) raises the cap by N; the file is re-read on every check, other items in the category add nothing. The block tells the worker to `ask_lead` with approval `{category: "tests", item: "<N> more runs", why}`, and, if the lead refuses the category or no more runs are needed, to `report_done` and list what is unverified.
+- **Relay worker** (`RELAY_ROLE=worker` and `RELAY_JOB_DIR` set): the count is per job, in `$RELAY_JOB_DIR/habits-tests.json`, so a worker restart does not reset it. Every approval in `$RELAY_JOB_DIR/job.json` `approvals` with `category: "tests"` and item `<N> more runs` (matches `/^(\d+) more runs?$/i`, N > 0) raises the cap by N; the file is re-read on every check, other items in the category add nothing. The block tells the worker to `ask_lead` with approval `{category: "tests", item: "<N> more runs", why}`, or to `report_done` and list what is unverified.
 
 ## Batching nudge
 
