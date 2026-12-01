@@ -1414,12 +1414,12 @@ export class Engine {
 		return rows
 			.map((jr) => {
 				const j = jr.job;
-				const files = j.repos.map((r) => `${r.key}${r.merged ? " (merged)" : r.pr ? ` (PR ${r.pr})` : ""}`).join(", ");
+				const files = j.repos.map((r) => `${r.key}${r.deliveredSha ? ` (delivered to ${r.deliverTo?.branch})` : r.merged ? " (merged)" : r.pr ? ` (PR ${r.pr})` : ""}`).join(", ");
 				const budget = `${Math.round(j.used.wallMs / 60_000)}/${Math.round(j.budget.wallMs / 60_000)} min, ${j.used.tokens}/${j.budget.tokens} tokens`;
 				const v = j.lastVerdict ? `${j.lastVerdict.verdict} (round ${j.lastVerdict.round}: ${j.lastVerdict.blockers}b ${j.lastVerdict.majors}m ${j.lastVerdict.minors}n)` : "none yet";
 				const lines = readLog(jr.dir, 5).map((l) => `    ${l.kind}: ${l.text}`).join("\n");
 				return `${j.id} [${j.state}] ${j.title}\n  repos: ${files || "-"}\n  round ${j.round + 1}, last verdict: ${v}\n  budget: ${budget}${j.paused ? `
-  paused: ${j.paused.why}` : ""}${j.endReason ? `\n  ended: ${j.endReason}` : ""}${j.notes.length ? `\n  notes: ${j.notes.slice(-3).join("; ")}` : ""}\n  log:\n${lines || "    -"}`;
+  paused: ${j.paused.why}` : ""}${j.waiting ? `\n  waiting: ${j.waiting.note}` : ""}${j.endReason ? `\n  ended: ${j.endReason}` : ""}${j.notes.length ? `\n  notes: ${j.notes.slice(-3).join("; ")}` : ""}\n  log:\n${lines || "    -"}`;
 			})
 			.join("\n\n");
 	}
