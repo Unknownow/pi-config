@@ -11,6 +11,10 @@ import { parseRoleSpec, type RoleSpec, THINKING_LEVELS, type Thinking } from "..
 
 export type Size = "small" | "normal" | "large";
 export type MergeMode = "after-pass" | "pr-only";
+/** Where a job is delivered: `local` squashes it onto the branch checked out in the lead's folder, `remote` pushes and merges a PR as before. */
+export type DeliveryMode = "local" | "remote";
+/** How `relay_finish` ends a session of local deliveries: one PR into the default branch, or a summary only. */
+export type FinishMode = "pr" | "manual";
 export const CATEGORIES = ["merge", "publish", "comments", "delete", "formats", "deps"] as const;
 export type Category = (typeof CATEGORIES)[number];
 /** What a worker may ask approval for: the Authority categories plus `files` (a path outside the brief's `## Files`) and `tests` (`<N> more runs` of run_tests). Neither is an Authority line. */
@@ -29,6 +33,7 @@ const MOVED_KEYS = ["roles.judge", "roles.critic", "reviewer", "judge", "tokenWe
 
 export interface RepoPolicy {
 	merge: MergeMode;
+	delivery: DeliveryMode;
 	protectedBranches: string[];
 	sensitivePaths: string[];
 }
@@ -46,6 +51,8 @@ export interface RelayConfig {
 	worker: { extensions: string[] };
 	repos: Record<string, Partial<RepoPolicy>>;
 	defaultMerge: MergeMode;
+	/** `mode`: local (the default) or remote delivery; `finish`: what relay_finish does. */
+	delivery: { mode: DeliveryMode; finish: FinishMode };
 	/** Rerun the brief's Verify commands after a delivery rebase that changed the tree. */
 	verifyAfterRebase: boolean;
 	askUser: Category[];
@@ -79,6 +86,7 @@ export const DEFAULTS: RelayConfig = {
 	worker: { extensions: [] },
 	repos: {},
 	defaultMerge: "after-pass",
+	delivery: { mode: "local", finish: "pr" },
 	verifyAfterRebase: false,
 	askUser: [],
 	knowledge: {
@@ -183,6 +191,8 @@ export function parseConfig(raw: unknown): Loaded {
 				const p: Partial<RepoPolicy> = {};
 				if (v.merge === "after-pass" || v.merge === "pr-only") p.merge = v.merge;
 				else if (v.merge !== undefined) warn(`repos.${k}.merge: expected "after-pass" or "pr-only"; using the default`);
+				if (v.delivery === "local" || v.delivery === "remote") p.delivery = v.delivery;
+				else if (v.delivery !== undefined) warn(`repos.${k}.delivery: expected "local" or "remote"; using the default`);
 				if (isStrings(v.protectedBranches)) p.protectedBranches = v.protectedBranches;
 				else if (v.protectedBranches !== undefined) warn(`repos.${k}.protectedBranches: expected a list; using the default`);
 				if (isStrings(v.sensitivePaths)) p.sensitivePaths = v.sensitivePaths;
@@ -193,6 +203,13 @@ export function parseConfig(raw: unknown): Loaded {
 	}
 	if (raw.defaultMerge === "after-pass" || raw.defaultMerge === "pr-only") c.defaultMerge = raw.defaultMerge;
 	else if (raw.defaultMerge !== undefined) warn(`defaultMerge: expected "after-pass" or "pr-only"; using "${DEFAULTS.defaultMerge}"`);
+	if (isObject(raw.delivery)) {
+		const dv = raw.delivery;
+		if (dv.mode === "local" || dv.mode === "remote") c.delivery.mode = dv.mode;
+		else if (dv.mode !== undefined) warn(`delivery.mode: expected "local" or "remote"; using "${DEFAULTS.delivery.mode}"`);
+		if (dv.finish === "pr" || dv.finish === "manual") c.delivery.finish = dv.finish;
+		else if (dv.finish !== undefined) warn(`delivery.finish: expected "pr" or "manual"; using "${DEFAULTS.delivery.finish}"`);
+	} else if (raw.delivery !== undefined) warn("delivery: expected {mode, finish}; using the defaults");
 	if (typeof raw.verifyAfterRebase === "boolean") c.verifyAfterRebase = raw.verifyAfterRebase;
 	else if (raw.verifyAfterRebase !== undefined) warn("verifyAfterRebase: expected a boolean; using false");
 	if (raw.askUser !== undefined) {
@@ -276,6 +293,7 @@ export function repoPolicy(c: RelayConfig, repoPath: string): RepoPolicy {
 	}
 	return {
 		merge: hit.merge ?? c.defaultMerge,
+		delivery: hit.delivery ?? c.delivery.mode,
 		protectedBranches: hit.protectedBranches ?? c.defaults.protectedBranches,
 		sensitivePaths: hit.sensitivePaths ?? c.defaults.sensitivePaths,
 	};

@@ -16,6 +16,8 @@ import { editBudgetProblem, measureEdits } from "./budget.ts";
 import { type RelayConfig, configPath, loadConfig, repoPolicy, saveRole } from "./config.ts";
 import { RELAY_ROLES, relayCompletions, relayDescription } from "./commands.ts";
 import { Engine } from "./engine.ts";
+import { finish as finishRepo } from "./finish.ts";
+import { resolveRepo } from "./steps/dispatch.ts";
 import { Activation, SET_REASON } from "./events.ts";
 import { newestFolders } from "../shared/session-folders.ts";
 import { jobRoot, listJobs } from "./job.ts";
@@ -66,6 +68,8 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 	let widgetTimer: ReturnType<typeof setInterval> | undefined;
 	let widgetShown = false;
 	let releaseDock: (() => void) | undefined;
+	/** Absolute paths the lead edited or wrote in this session: dispatch counts every other uncommitted file of a Target folder as foreign (bash edits too). */
+	const leadEdited = new Set<string>();
 
 	/** The dock's right column (S33): the unfinished jobs of this session with their live tool stream; published every 2 s. */
 	function paintWidget(): void {
@@ -129,6 +133,7 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 			await eng.adopt();
 			await eng.prCleanup();
 			await eng.restack();
+			await eng.retryWaiting();
 		} catch (e) {
 			ctx.ui?.notify?.(`relay: scan of unfinished jobs failed: ${(e as Error).message}`, "warning");
 		}
@@ -149,7 +154,7 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 		}
 	};
 
-	const offMsg = () => (act.inSet ? SET_REASON : `relay: lead mode is off (${act.reason || "not decided"}); /relay on turns it on.`);
+	const offMsg = () => (act.inJobSet ? SET_REASON : `relay: lead mode is off (${act.reason || "not decided"}); /relay on turns it on.`);
 	const off = () => text(offMsg());
 
 	const claimWt = async (event: string, payload: object, timeoutMs: number): Promise<any> => {
@@ -259,6 +264,7 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 			const m = await measureEdits(run, [ctx.cwd, ...foldersOf(ctx)]);
 			const why = editBudgetProblem(m, abs, cfg.editBudget);
 			if (why) return { block: true, reason: why };
+			if (abs) leadEdited.add(abs);
 			return;
 		}
 		if (/(^|__)bash$/.test(event.toolName)) await logAction(String(input.command ?? ""), ctx);
@@ -273,6 +279,12 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 			overBudgetNoted = true;
 			ctx.ui?.notify?.(`relay: edit budget exceeded by bash (${m.lines} lines, ${m.files.length} files uncommitted); the next edit or write is refused. Commit, or write a brief and relay_dispatch it.`, "warning");
 		} else if (!over) overBudgetNoted = false;
+	});
+
+	// a job waiting for the lead's folder (a refused fast-forward) is retried after each lead turn, not only by the 10-min scan
+	pi.on("agent_end", async () => {
+		if (act.mode !== "on" || !engine) return;
+		void engine.retryWaiting().catch(() => undefined);
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -313,14 +325,17 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 	const fmt = (tool: string, e: string) => text(e.startsWith("relay:") ? e : `${tool}: ${e}`);
 
 	// One implementation per action, shared by the tools and the commands.
-	async function doDispatch(ctx: any, p: { brief: string; size?: string; draft?: string; overrides?: any }): Promise<{ id: string; queued: boolean } | { error: string }> {
+	async function doDispatch(ctx: any, p: { brief: string; size?: string; draft?: string; overrides?: any; allowDirty?: boolean }): Promise<{ id: string; queued: boolean } | { error: string }> {
 		if (!(await leadOn(ctx))) return { error: offMsg() };
-		if (act.inSet) return { error: SET_REASON };
+		if (act.inJobSet) return { error: SET_REASON };
 		const eng = await engineFor(ctx);
 		if ("error" in eng) return { error: eng.error };
 		if (p.size !== undefined && !["small", "normal", "large"].includes(p.size)) return { error: 'size must be "small", "normal" or "large"' };
-		const r = await eng.dispatch({ brief: p.brief, size: p.size as Size | undefined, draft: p.draft, overrides: p.overrides });
-		return "error" in r ? { error: r.error } : { id: r.id, queued: r.queued };
+		const r = await eng.dispatch({ brief: p.brief, size: p.size as Size | undefined, draft: p.draft, overrides: p.overrides, leadEdited: [...leadEdited], allowDirty: p.allowDirty === true });
+		if ("error" in r) return { error: r.error };
+		// the lead's edits moved into the job (a queued job takes them when it starts)
+		if (!r.queued) leadEdited.clear();
+		return { id: r.id, queued: r.queued };
 	}
 	async function doStop(ctx: any, id: string): Promise<{ ok: true } | { error: string }> {
 		if (!(await leadOn(ctx))) return { error: offMsg() };
@@ -329,7 +344,7 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 	}
 	async function doFollowup(ctx: any, id: string, words: string): Promise<{ ok: true; n: number; queued: boolean } | { error: string }> {
 		if (!(await leadOn(ctx))) return { error: offMsg() };
-		if (act.inSet) return { error: SET_REASON };
+		if (act.inJobSet) return { error: SET_REASON };
 		const eng = await engineFor(ctx);
 		if ("error" in eng) return { error: eng.error };
 		return eng.followup(id, words);
@@ -356,13 +371,14 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 	pi.registerTool({
 		name: "relay_dispatch",
 		label: "Relay dispatch",
-		description: "Hand a complete brief to a worker. Validates it, moves your uncommitted edits into the job, creates the set and starts the worker. Returns the job id; relay reports when it is done.",
+		description: "Hand a complete brief to a worker. Validates it, moves your uncommitted edits into the job, creates the set and starts the worker. Returns the job id; relay reports when it is done. In local delivery it is refused while a Target folder has uncommitted changes you did not make: tell the user, and pass allowDirty: true only after they agree.",
 		promptSnippet: "relay_dispatch: start a job from a brief (your uncommitted edits move into it)",
 		parameters: T.Object({
 			brief: T.String(),
 			size: T.Optional(T.String({ description: "small | normal | large" })),
 			draft: T.Optional(T.String({ description: "The critic draft id, to attach its rounds" })),
 			overrides: T.Optional(T.Array(T.Object({ decision: T.String(), finding: T.String(), reason: T.String() }), { description: "Locked decisions you overrode, with the finding and the reason" })),
+			allowDirty: T.Optional(T.Boolean({ description: "Only after the user agreed: uncommitted changes you did not make move into the job too" })),
 		}),
 		async execute(_id: string, p: any, _s: any, _u: any, ctx: any) {
 			const r = await doDispatch(ctx, p);
@@ -503,6 +519,24 @@ export function createLead(pi: ExtensionAPI, d: LeadDeps) {
 		async execute(_id: string, p: any, _s: any, _u: any, ctx: any) {
 			const r = await doFollowup(ctx, p.job, p.text);
 			return "error" in r ? fmt("relay_followup", r.error) : text(`follow-up ${r.n} of job ${p.job} ${r.queued ? "queued" : "started"}. relay reports when it is done.`);
+		},
+	});
+
+	pi.registerTool({
+		name: "relay_finish",
+		label: "Relay finish",
+		description: "When all jobs are done: bring the branch of your folder (the jobs delivered locally) to the repo's default branch. relay.json delivery.finish pr: pushes your branch (on the default branch itself: a new relay/<date>-<n> branch) and opens one PR into the default branch; it never merges. manual: a summary only. Refused while a job of this session still runs or delivers into the repo.",
+		promptSnippet: "relay_finish: one PR of the local deliveries into the default branch (never merges)",
+		parameters: T.Object({ repo: T.Optional(T.String({ description: "The repo folder or name (default: your working folder's repo)" })) }),
+		async execute(_id: string, p: any, _s: any, _u: any, ctx: any) {
+			const refuse = await needsLead(ctx);
+			if (refuse) return refuse;
+			const eng = await engineFor(ctx);
+			if ("error" in eng) return text(`relay_finish: ${eng.error.replace("relay_dispatch", "relay_finish")}`);
+			const folder = await resolveRepo({ run, leadCwd: ctx.cwd, folders: () => foldersOf(ctx) }, p.repo ?? ".");
+			if (!folder) return text(`relay_finish: "${p.repo ?? ctx.cwd}" is not a git repo (a folder, or the name of your repo or an added folder)`);
+			const r = await finishRepo({ run, cfg, root: eng.root, folder, busy: await eng.busyFor(folder) });
+			return "error" in r ? text(`relay_finish: ${r.error}`) : text(r.text, r.url ? { url: r.url } : {});
 		},
 	});
 
