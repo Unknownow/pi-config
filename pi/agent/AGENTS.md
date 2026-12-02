@@ -20,7 +20,8 @@ Everything a tool returns stays in context and is re-sent on every later call.
 
 - Keep working until you need the user's input, a tool result or an explorer's answer.
 - Put independent tool calls in the same reply so they run in parallel (the habits extension nudges when you don't).
-- Run long commands in the foreground with a timeout. To wait for a job, poll every few seconds in the same call; never sleep for minutes.
+- Run a command in the foreground when it finishes within about 2 minutes (most commands): one call, a reliable exit code, automatic cleanup.
+- A command that can take longer (e2e runs, long builds, watchers): start it in the background with output and exit code in files (`nohup sh -c '<cmd>; echo $? > /tmp/<name>.exit' > /tmp/<name>.log 2>&1 &`), then check it with short calls (each under 60 s) and report progress. A steering message from the user only arrives between tool calls, so a long foreground call keeps them waiting. Never sleep for minutes. The habits extension blocks foreground waits over 120 s and stops a running bash call when the user sends a message.
 
 ## Tests
 

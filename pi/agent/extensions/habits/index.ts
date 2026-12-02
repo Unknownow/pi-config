@@ -1,17 +1,19 @@
 /**
  * habits extension: owns every test run (run_tests), blocks direct test commands in bash, caps test runs,
- * and nudges the model to batch independent read-only calls. See README.md.
+ * nudges the model to batch independent read-only calls, and keeps long foreground bash calls from delaying the
+ * user's steering messages. See README.md.
  */
 
 import { execFile } from "node:child_process";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { acquireLock, ADVISOR_CAP_ENV, FORWARD_ENV, TOOLS_ENV, USAGE_FILE_ENV } from "../agents/api.ts";
 import { BASE_CAP, Cap, isWorker } from "./cap.ts";
 import { testCommandProblem } from "./classify.ts";
 import { cachedConfig, loadRepoConfig } from "./config.ts";
 import { flakyFile, readFlaky, repoKey } from "./flaky.ts";
+import { Interrupter, interruptedText, LONG_SECONDS, longForegroundProblem } from "./long.ts";
 import { Nudge, NUDGE_TEXT } from "./nudge.ts";
 import { formatReport } from "./report.ts";
 import { buildArgv, executePlan, recordHits, runProcess, Serial, spawnSpec, testEnv, withLock } from "./run.ts";
@@ -32,6 +34,45 @@ export default function habits(pi: ExtensionAPI) {
 	const nudge = new Nudge();
 	const queue = new Serial();
 	const env = testEnv(process.env, [TOOLS_ENV, USAGE_FILE_ENV, ADVISOR_CAP_ENV, FORWARD_ENV]);
+	const interrupter = new Interrupter();
+
+	// A steering message waits until every tool call of the turn has finished: stop long bash calls so it arrives now.
+	pi.on("input", async (event: { streamingBehavior?: string; source?: string }) => {
+		if (event.streamingBehavior === "steer" && event.source !== "extension") interrupter.steer();
+		return { action: "continue" as const };
+	});
+
+	// The built-in bash, run with an abort signal of its own that `interrupter` can fire.
+	const bashBase = createBashToolDefinition(process.cwd());
+	pi.registerTool({
+		...bashBase,
+		promptGuidelines: [
+			...(bashBase.promptGuidelines ?? []),
+			`Run bash commands in the foreground when they finish within about ${LONG_SECONDS / 60} minutes. Anything that can take longer (e2e runs, long builds, watchers): start it in the background with output in a log file, then check the log with short calls; a foreground wait over ${LONG_SECONDS} s is blocked, and a running bash call is stopped when the user sends a message.`,
+		],
+		async execute(id, params, signal, onUpdate, ctx) {
+			const settings = (pi.getSettings?.() ?? {}) as { shellPath?: string; shellCommandPrefix?: string };
+			const def = createBashToolDefinition(ctx?.cwd ?? process.cwd(), { shellPath: settings.shellPath, commandPrefix: settings.shellCommandPrefix });
+			const own = new AbortController();
+			const forward = () => own.abort();
+			if (signal?.aborted) own.abort();
+			else signal?.addEventListener("abort", forward, { once: true });
+			const started = Date.now();
+			interrupter.start(id, forward);
+			try {
+				return await def.execute(id, params, own.signal, onUpdate, ctx);
+			} catch (err) {
+				if (interrupter.end(id) && !signal?.aborted) {
+					const out = err instanceof Error ? err.message.replace(/(\n\n)?Command aborted$/, "") : "";
+					throw new Error(interruptedText(out, Date.now() - started));
+				}
+				throw err;
+			} finally {
+				interrupter.end(id);
+				signal?.removeEventListener("abort", forward);
+			}
+		},
+	});
 
 	pi.on("before_agent_start", async (event: { messageType?: string }) => {
 		if (event.messageType !== "custom") cap.reset();
@@ -39,7 +80,8 @@ export default function habits(pi: ExtensionAPI) {
 
 	pi.on("tool_call", async (event: { toolName: string; input?: Record<string, unknown> }, ctx: { cwd: string }) => {
 		if (/(^|__)bash$/.test(event.toolName)) {
-			const why = testCommandProblem(String(event.input?.command ?? ""), ctx.cwd, (dir) => configFor(dir).suites.length > 0, BASE_CAP);
+			const command = String(event.input?.command ?? "");
+			const why = testCommandProblem(command, ctx.cwd, (dir) => configFor(dir).suites.length > 0, BASE_CAP) ?? longForegroundProblem(command, event.input?.timeout);
 			if (why) return { block: true, reason: why };
 		} else if (event.toolName === "run_tests") {
 			const why = cap.problem();

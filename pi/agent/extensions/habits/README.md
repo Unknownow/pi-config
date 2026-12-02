@@ -1,13 +1,14 @@
 # habits
 
-Global pi extension that keeps sessions from burning time on tests and on one-call-per-turn exploring. It loads in every normal session and in relay workers (`worker.extensions` in `pi/agent/relay.json`). It does four things:
+Global pi extension that keeps sessions from burning time on tests and on one-call-per-turn exploring. It loads in every normal session and in relay workers (`worker.extensions` in `pi/agent/relay.json`). It does five things:
 
 1. **`run_tests` tool**: the one way to run tests.
 2. **Guard**: direct test commands in `bash` are blocked.
 3. **Cap**: at most 10 `run_tests` calls per request (per job in relay).
 4. **Batching nudge**: a reminder after 4 turns that each made one read-only call.
+5. **Long commands**: foreground `bash` waits over 120 s are blocked, and a running `bash` call is stopped when the user steers (see below).
 
-Tests: `cd pi/agent/extensions/habits && node --experimental-strip-types --test *.test.ts`. Logic lives in modules without pi imports (`classify`, `select`, `config`, `flaky`, `cap`, `nudge`, `report`, `run`); only `index.ts` imports pi, `typebox` and `../agents/api.ts`.
+Tests: `cd pi/agent/extensions/habits && node --experimental-strip-types --test *.test.ts`. Logic lives in modules without pi imports (`classify`, `select`, `config`, `flaky`, `cap`, `nudge`, `report`, `run`, `long`); only `index.ts` imports pi, `typebox` and `../agents/api.ts`.
 
 ## `run_tests`
 
@@ -78,6 +79,13 @@ A leading `cd <dir>` moves the folder the config is looked up from. The reason s
 ## Batching nudge
 
 On `turn_end`, a turn counts as a "single read" when the assistant made exactly one tool call and it is `read`, `grep`, `find`, `ls`, or a `bash` call that `readOnlyProblem` (shared/readonly-bash.ts) accepts. After 4 such turns in a row the next `tool_result` gets one line appended: "[habits] Several turns in a row made one read-only call each. Put independent reads, searches and git queries in ONE reply; pi runs them in parallel." The counter then resets; any other turn resets it too.
+
+## Long commands (`long.ts`)
+
+pi delivers a steering message only after every tool call of the turn has finished, so a `bash` call that blocks for minutes (e.g. `timeout 2400 node e2e.mjs`) keeps the user waiting. Rule of thumb: foreground for commands that finish within ~2 minutes, background + short log checks for anything longer.
+
+- **Block**: a `bash` call whose `timeout` parameter, or a `timeout <N>` / `sleep <N>` in the command (`s/m/h/d` suffixes), is over 120 s is blocked, unless the command backgrounds work (`&` as job control, `nohup`, `setsid`, `disown`). The reason tells the model how to background it and check the log.
+- **Interrupt**: habits registers `bash` itself (the built-in `createBashToolDefinition`, with `shellPath` and `shellCommandPrefix` from the settings, plus one prompt guideline) to give each call an abort signal of its own. On an `input` event with `streamingBehavior: "steer"` (not from an extension; relay's RPC steers count), each running `bash` call that has run for 10 s is aborted, and younger ones when they reach 10 s. The model gets the output so far plus a note to read the message and background the command if it still has to run. Esc and the agent's own abort work as before. Another extension that registers `bash` would replace this one.
 
 ## Not covered
 
