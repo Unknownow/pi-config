@@ -41,7 +41,7 @@ re-added would move): the working folder, the added folders that exist, the rule
 the added folders with their paths and sizes and the instruction to read them before planning or changing anything
 there (`addedFolderRules: "full"` loads their text into the prompt instead), the hint to use absolute paths and
 `git -C <folder>`, and "The judge reviews every git repo listed here". Skills (`.pi/skills`, `.agents/skills`) and
-prompts (`.pi/prompts`) of the added folders are added through `resources_discover`. The status bar shows `+N folders`.
+prompts (`.pi/prompts`) of the added folders are added through `resources_discover`; a skill whose name pi already has (loaded for the session, or from an earlier added folder or skills dir) is left out, so pi does not warn about duplicates. The status bar shows `+N folders`.
 
 ## Worktree sets
 

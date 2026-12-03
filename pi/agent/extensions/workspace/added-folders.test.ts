@@ -28,7 +28,7 @@ const { registerFolders } = await import("./added-folders.ts");
 type Handler = (...a: unknown[]) => unknown;
 const slash = (p: string) => p.replace(/\\/g, "/");
 
-function setup(o: { flag?: string; branch?: unknown[]; rules?: "paths" | "full" } = {}) {
+function setup(o: { flag?: string; branch?: unknown[]; rules?: "paths" | "full"; loaded?: string[] } = {}) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "ws-folders-"));
 	const cwd = path.join(root, "work");
 	const a = path.join(root, "a");
@@ -47,6 +47,8 @@ function setup(o: { flag?: string; branch?: unknown[]; rules?: "paths" | "full" 
 		registerCommand: (name: string, c: { handler: Handler; getArgumentCompletions: (p: string) => unknown }) => void commands.set(name, c),
 		on: (event: string, h: Handler) => void handlers.set(event, h),
 		getFlag: (name: string) => (name === "add-dir" ? o.flag : undefined),
+		// the skills pi loaded for the session, as `skill:<name>` commands, next to an extension command
+		getCommands: () => [...(o.loaded ?? []).map((n) => ({ name: `skill:${n}`, source: "skill" })), { name: "folders", source: "extension" }],
 		appendEntry: (type: string, data: { v: number; cwd: string; folders: string[] }) => {
 			appended.push({ type, data });
 			branch.push({ type: "custom", customType: type, data });
@@ -166,15 +168,69 @@ test("the workspace section is set on every turn, also without folders; rules fi
 	assert.ok(!full.sections.workspace.includes("Rules files"));
 });
 
-test("resources_discover gives the added folders' skills and prompts", async () => {
+function skill(dir: string, name: string, frontmatterName?: string): string {
+	const file = path.join(dir, "SKILL.md");
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(file, `---\n${frontmatterName ? `name: ${frontmatterName}\n` : ""}description: ${name} skill\n---\nbody\n`);
+	return file;
+}
+
+async function discover(s: ReturnType<typeof setup>) {
+	return (await s.handlers.get("resources_discover")!({ type: "resources_discover", cwd: s.cwd, reason: "startup" }, s.ctx)) as {
+		skillPaths: string[];
+		promptPaths: string[];
+	};
+}
+
+test("resources_discover gives the added folders' skills (as SKILL.md files) and prompts", async () => {
 	const s = setup();
 	await s.folders.start("startup", s.ctx as never);
-	fs.mkdirSync(path.join(s.a, ".pi", "skills"), { recursive: true });
+	const file = skill(path.join(s.a, ".pi", "skills", "fresh"), "fresh");
 	fs.mkdirSync(path.join(s.a, ".pi", "prompts"), { recursive: true });
 	await s.run(`add ${s.a}`);
-	const r = (await s.handlers.get("resources_discover")!()) as { skillPaths: string[]; promptPaths: string[] };
-	assert.deepEqual(r.skillPaths, [path.join(slash(s.a), ".pi", "skills")]);
+	const r = await discover(s);
+	assert.deepEqual(r.skillPaths, [file]);
 	assert.deepEqual(r.promptPaths, [path.join(slash(s.a), ".pi", "prompts")]);
+});
+
+test("a skill whose name pi already loaded for the session is not returned", async () => {
+	const s = setup({ loaded: ["review"] });
+	await s.folders.start("startup", s.ctx as never);
+	skill(path.join(s.a, ".pi", "skills", "review"), "review");
+	const fresh = skill(path.join(s.a, ".pi", "skills", "fresh"), "fresh");
+	await s.run(`add ${s.a}`);
+	assert.deepEqual((await discover(s)).skillPaths, [fresh]);
+});
+
+test("a duplicate name keeps the first added folder, and .pi/skills before .agents/skills", async () => {
+	const s = setup();
+	await s.folders.start("startup", s.ctx as never);
+	const first = skill(path.join(s.a, ".pi", "skills", "dup"), "dup");
+	skill(path.join(s.a, ".agents", "skills", "dup"), "dup");
+	skill(path.join(s.b, ".agents", "skills", "dup"), "dup");
+	await s.run(`add ${s.a}`);
+	await s.run(`add ${s.b}`);
+	assert.deepEqual((await discover(s)).skillPaths, [first]);
+});
+
+test("the skill name is the frontmatter name when set, else the directory name", async () => {
+	const s = setup({ loaded: ["hello"] });
+	await s.folders.start("startup", s.ctx as never);
+	const renamed = skill(path.join(s.a, ".pi", "skills", "hello"), "renamed", "other");
+	skill(path.join(s.a, ".pi", "skills", "dir-one"), "dir-one", "hello");
+	await s.run(`add ${s.a}`);
+	assert.deepEqual((await discover(s)).skillPaths, [renamed]);
+});
+
+test("a nested skill is found; a folder with SKILL.md is one skill and is not walked further", async () => {
+	const s = setup();
+	await s.folders.start("startup", s.ctx as never);
+	const nested = skill(path.join(s.a, ".pi", "skills", "group", "x"), "x");
+	const outer = skill(path.join(s.a, ".pi", "skills", "outer"), "outer");
+	skill(path.join(s.a, ".pi", "skills", "outer", "inner"), "inner");
+	skill(path.join(s.a, ".pi", "skills", ".hidden"), "hidden");
+	await s.run(`add ${s.a}`);
+	assert.deepEqual((await discover(s)).skillPaths.sort(), [nested, outer].sort());
 });
 
 test("completions of /folders read the live list", async () => {
