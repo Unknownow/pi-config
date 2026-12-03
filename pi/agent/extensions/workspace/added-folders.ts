@@ -14,6 +14,7 @@ import { worktreeForFolder } from "./add-folder.ts";
 import { foldersCompletions, foldersDescription, foldersUsage, isKnownFolders } from "./commands.ts";
 import type { WtConfig } from "./config.ts";
 import { addDirFolders, legacyFolders } from "./folders.ts";
+import { skillFiles, skillName } from "./skill-files.ts";
 import type { Git } from "./git-ops.ts";
 import { Progress } from "./progress.ts";
 import { workspaceSection } from "./prompt.ts";
@@ -193,12 +194,22 @@ export function registerFolders(pi: ExtensionAPI, deps: FolderDeps): Folders {
 		opts.sections.workspace = workspaceSection(ctx.cwd, list, listed);
 	});
 
-	// Skills and prompts of the added folders (session_start runs before this, also on reload).
+	// Skills and prompts of the added folders (session_start runs before this, also on reload). Skills are given one file at a
+	// time: a name pi already loaded for the session, or one an earlier added folder (or skills dir) gave, is left out, so pi
+	// does not warn about duplicates.
 	pi.on("resources_discover", async () => {
+		const taken = new Set(pi.getCommands().filter((c) => c.source === "skill").map((c) => c.name.slice("skill:".length)));
 		const skillPaths: string[] = [];
 		const promptPaths: string[] = [];
 		for (const f of existing()) {
-			for (const d of [path.join(f, ".pi", "skills"), path.join(f, ".agents", "skills")]) if (fs.existsSync(d)) skillPaths.push(d);
+			for (const d of [path.join(f, ".pi", "skills"), path.join(f, ".agents", "skills")]) {
+				for (const file of skillFiles(d)) {
+					const name = skillName(file);
+					if (name === null || taken.has(name)) continue;
+					taken.add(name);
+					skillPaths.push(file);
+				}
+			}
 			const dir = path.join(f, ".pi", "prompts");
 			if (fs.existsSync(dir)) promptPaths.push(dir);
 		}
